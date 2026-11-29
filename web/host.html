@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14120e">
+  <meta name="format-detection" content="telephone=no">
+  <title>CamDeck</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%2314120e' width='32' height='32'/%3E%3Crect fill='%23e23b2f' x='7' y='7' width='18' height='18'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/public/app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">CamDeck</div>
+    <div class="top-meta">
+      <span id="guest-count">No room</span>
+      <button id="invite-open" type="button" hidden>Invite</button>
+      <button id="sound" type="button" hidden>Enable sound</button>
+    </div>
+  </header>
+
+  <main id="stage-empty" class="empty-stage">
+    <p class="kicker">One room, one program</p>
+    <h1>Cut between phones. Leave the sound up.</h1>
+    <p class="lede">Guests open a link in the browser. You see a small preview of each camera and take the one you armed.</p>
+    <button id="create" type="button" class="primary">Create room</button>
+  </main>
+
+  <main id="stage" class="director" hidden>
+    <section class="monitor" aria-live="polite">
+      <div class="tally">
+        <span id="tally-lamp">Standby</span>
+        <span id="program-name">No camera</span>
+      </div>
+      <div id="monitors" class="stage-videos"></div>
+    </section>
+    <button id="cut" type="button" disabled>Cut</button>
+    <p id="empty-grid" class="waiting">Waiting for cameras</p>
+    <section id="grid" class="grid"></section>
+    <p class="note">Every mic stays in the mix. A cut changes the picture only. Use headphones.</p>
+  </main>
+
+  <dialog id="invite">
+    <div class="sheet">
+      <p class="kicker">Join on a phone</p>
+      <img id="qr" alt="" width="280" height="280">
+      <p id="room-code" class="room-code"></p>
+      <label class="url-label" for="join-url">Or type this link</label>
+      <input id="join-url" readonly>
+      <div class="sheet-actions">
+        <button id="copy" type="button" class="primary">Copy link</button>
+        <button id="close-invite" type="button" class="quiet">Close</button>
+      </div>
+      <button id="new-room" type="button" class="texty">New room</button>
+    </div>
+  </dialog>
+
+  <div id="mix"></div>
+  <p id="status" class="status" role="status"></p>
+  <script type="module" src="/dist/host.js"></script>
+</body>
+</html>

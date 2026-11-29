@@ -1,0 +1,6 @@
+node_modules
+certs
+web/dist
+*.flv
+*.log
+.DS_Store
