@@ -1,1 +1,87 @@
 # CamDeck
+
+One room. One program out. Guests join from the phone browser with a QR code. The host sees a low-rate preview grid and cuts by hand. Microphones stay in the mix across a cut.
+
+There is no app, no account, and no phone-to-phone mesh. One mediasoup worker inside this Node process is the SFU.
+
+## Run
+
+```bash
+npm install
+npm start
+```
+
+Open `https://127.0.0.1:4443`, accept the local certificate, and create a room. For a same-machine check, set the announced address to loopback so the browser and the SFU agree:
+
+```bash
+ANNOUNCED_IP=127.0.0.1 npm start
+```
+
+`npm test` checks the switcher, the bitrate cap, and that the mediasoup worker starts. `npm run smoke` drives three fake cameras in headless Chrome, cuts, and writes a short program file.
+
+## Two phones
+
+Phones cannot use `localhost`. They have to reach this computer.
+
+1. Put the laptop and the phones on the same Wi-Fi.
+2. Start with the laptop’s LAN address: `ANNOUNCED_IP=192.168.1.20 npm start` (use the address `npm start` prints when you omit the variable, if that address is the Wi-Fi one).
+3. On the host phone, open `https://192.168.1.20:4443`.
+4. Accept the certificate warning. Android Chrome: Advanced → proceed. iPhone: a tap-through is not enough. AirDrop `certs/cert.pem` to the phone, install the profile, then enable full trust in Settings → General → About → Certificate Trust Settings. The name on the certificate must be the same host you open.
+5. Create a room and scan the QR with the guest phone, or type the link. Allow camera and microphone. Leave the guest tab in the foreground.
+6. The first camera is already the program. The second is armed as next (its full encode is already on). Tap another preview to arm it, then Cut. Space also cuts on a keyboard.
+7. Use headphones on the host. Every guest mic is in the mix, and a cut does not tear that mix down.
+
+UDP `40000–40099` and TCP `40100–40199` have to reach the computer from the phones. The first time you run, CamDeck writes a self-signed cert in `certs/`. That directory is local; do not commit it.
+
+## What this process actually sends
+
+| Feed | Who encodes it | Who receives it |
+| --- | --- | --- |
+| Preview, 320×180 at 8 fps, about 120 kbps | Every guest, always | Host grid only |
+| Program, 720p24, about 1.5 Mbps | The live camera and the one armed next camera | Host program monitor, the small “next” thumbnail, and egress |
+| Opus mic | Every guest, always | Host mix, and egress |
+
+The server pauses a program producer that is neither live nor next, and it sets a REMB cap to match (about 200 kbps cold, about 1.7 Mbps hot). The browser also disables that capture track, so a cold phone should stop spending the 720p encode. Previews are a second track from a small canvas, not a scaled copy the SFU invented, because mobile Safari still cannot be trusted to simulcast.
+
+Nothing on the server composites five full frames. A cut is a subscriber change: the armed picture is already decoding in the next thumbnail, and the monitor swaps elements.
+
+The director is a stub. `MIN_HOLD_MS` is 1.5 seconds. Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”); the cut is not refused just because that timer is running. The room holds at most six guests. One host. Refreshing the host page rejoins with the in-memory host key.
+
+## One program egress
+
+Egress is off unless you set `EGRESS_URL`. One ffmpeg process, one destination:
+
+```bash
+EGRESS_URL=file:/tmp/camdeck-program.flv npm start
+EGRESS_URL=rtmp://a.rtmp.youtube.com/live2/YOUR_STREAM_KEY npm start
+```
+
+The stream key stays in the environment. Nothing in this repo is a YouTube account. The URL is not printed back by `/api/state`.
+
+ffmpeg transcodes the single program picture (H264 or VP8 in, H264 out) and mixes the guest mics. A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the stream. WHIP is not implemented.
+
+If ffmpeg cannot follow the new video SSRC, the room keeps running and `/api/state` shows the egress error. The director’s browser mix does not depend on ffmpeg.
+
+## Why mediasoup in-process
+
+LiveKit Cloud, or any hosted SFU, would need an account and a secret this repo does not have. Docker is not required here. mediasoup is one worker in the same process as the page and the WebSocket, which is the smallest thing that still gives a real SFU: phones send media up, not to each other.
+
+**Latency.** A LAN program picture is typically a few hundred milliseconds behind the camera (encode, jitter buffer, decode). The SFU adds a forwarding hop, not a mix hop. Previews are allowed to be later and uglier. This is a director tool, not an in-ear monitor of the program.
+
+**Battery.** A cold phone sends a tiny preview plus a mic. A hot phone also sends 720p. The host decodes every preview and at most two full pictures (program and the armed next camera). That is the cost of a cut that does not wait for a keyframe from a standing start. It is much cheaper than a mesh of full feeds, and more expensive than leaving the camera encoder off entirely.
+
+**Egress and NAT.** The laptop (or a small VM you can actually reach) must be the announced ICE address. There is no TURN server. On a strict mobile NAT this will fail until the announced address is reachable; same-Wi-Fi is the path that works today. Egress costs one encode of the program, not five.
+
+## Deferred
+
+- Accounts, and any auth beyond the room code and the host key
+- Graphics burned into the program (the on-air lamp is only on the phone)
+- Auto-switching, shot detection, anything that picks a camera for you
+- More than one room per process, more than one egress destination
+- Clip export, ISO recording, audio-follow-video crossfades
+- WHIP, TURN, and a publicly trusted certificate
+- A YouTube-specific setup flow
+
+## Layout
+
+`server/` is the room, the switcher, and optional ffmpeg egress. `web/` is the host and the guest. Both are static pages bundled with esbuild because `mediasoup-client` has to run in the browser. State lives in memory and disappears when the process stops.

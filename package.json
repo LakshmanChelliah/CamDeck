@@ -1,0 +1,24 @@
+{
+  "name": "camdeck",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "start": "node scripts/build.js && node server/index.js",
+    "test": "node --test server/*.test.js",
+    "smoke": "node scripts/build.js && node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "mediasoup": "^3.32.2",
+    "mediasoup-client": "^3.26.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "puppeteer-core": "^25.19.0"
+  }
+}
