@@ -55,13 +55,15 @@ Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”)
 
 The room starts in prep. The grid and the director run, and ffmpeg does not start. Tap **Record** to write the switched program on this computer. Tap **Stop** to close the file and return to prep.
 
-Each take is a new folder under the directory of `EGRESS_URL` when that is a `file:` path, or under the system temp directory otherwise:
+The room starts in prep. The grid and the director run, and ffmpeg does not start. Tap **Record** to write the switched program on this computer. Tap **Stop** to close the file and return to prep. **All cameras** also keeps each phone's full picture on for the take and writes that phone beside the program file. The files stay on this computer. A guest phone does not keep a copy.
+
+`program.flv` is the switched program. `cam-1-<name>.flv`, `cam-2-<name>.flv`, and so on are the cameras, in the order they joined. `clock.json` is the shared clock: `t0` is the wall-clock time Record was tapped, and every file has `offsetMs`, the milliseconds after `t0` when that file started. The same `t0=...;offsetMs=...` string is in each file's comment metadata, so the files can be aligned later.
 
 ```bash
 EGRESS_URL=file:/tmp/camdeck-program.flv npm start
 ```
 
-The file inside the take is `program.flv` (H264 and AAC). A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt and does not pop. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the file.
+The folder is created under that file's directory, in `camdeck/<time>/`. A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt and does not pop. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the program file.
 
 Livestream is deferred: no RTMP, WHIP, YouTube, or OBS output in this proof. If ffmpeg cannot follow the new video SSRC, the room keeps running and `/api/state` shows the egress error. The director’s browser mix does not depend on ffmpeg.
 
@@ -82,7 +84,7 @@ LiveKit Cloud, or any hosted SFU, would need an account and a secret this repo d
 - Livestream to RTMP, WHIP, YouTube, or OBS
 - Shot detection, and any learned director
 - More than one room per process, more than one egress destination
-- Clip export, ISO recording, audio-follow-video crossfades
+- Full-resolution ISO of every phone, clip export, and audio-follow-video crossfades
 - TURN, and a publicly trusted certificate
 
 ## Layout

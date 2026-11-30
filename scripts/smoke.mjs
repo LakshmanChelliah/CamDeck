@@ -266,8 +266,11 @@ try {
     if (prep.egress?.phase !== 'prep' || prep.egress?.running) {
       throw new Error(`ffmpeg started before Record: ${JSON.stringify(prep.egress)}`);
     }
+    console.log('egress: prep', prep.egress?.phase);
+    await host.evaluate(() => document.querySelector('#all-cameras').click());
+    await host.waitForFunction(() => document.querySelector('#all-cameras')?.getAttribute('aria-pressed') === 'true', poll);
     await host.evaluate(() => document.querySelector('#record').click());
-    await host.waitForFunction(() => document.querySelector('#record-state')?.textContent === 'Recording', poll);
+    await host.waitForFunction(() => (document.querySelector('#record-state')?.textContent || '').startsWith('Recording'), poll);
     const recorded = await waitFor(async () => {
       const state = await getJson(`${origin}/api/state`);
       if (state.egress?.phase !== 'recording' || !state.egress?.running || !state.egress?.programPath) return null;
@@ -276,6 +279,15 @@ try {
     const egressFile = recorded.egress.programPath;
     egressFileHolder.path = egressFile;
     console.log('egress: recording', egressFile);
+    const clockPath = path.join(path.dirname(egressFile), 'clock.json');
+    const clock = JSON.parse(fs.readFileSync(clockPath, 'utf8'));
+    const cameraFile = (clock.files || []).find((entry) => entry.kind === 'camera');
+    if (!clock.t0 || !cameraFile || clock.files.some((entry) => typeof entry.offsetMs !== 'number')) {
+      throw new Error(`clock is missing a shared t0: ${JSON.stringify(clock)}`);
+    }
+    const cameraPath = path.join(path.dirname(egressFile), cameraFile.file);
+    await waitFor(async () => (fs.existsSync(cameraPath) && fs.statSync(cameraPath).size > 0 ? cameraPath : null), 'camera file', 15000);
+    console.log('egress: clock', clock.t0, clock.files.map((entry) => entry.file));
     await waitFor(async () => {
       if (!fs.existsSync(egressFile) || fs.statSync(egressFile).size < 20000) return null;
       return fs.statSync(egressFile).size;
