@@ -1,3 +1,5 @@
+import { DEFAULT_PRESET_ID, PRESETS } from './director.js';
+
 // Asymmetric bitrate is the product constraint.
 // Every guest always sends a tiny preview. The 720p encode exists only for the
 // program camera and the single armed next camera. The server never composites
@@ -19,7 +21,7 @@ export const PROGRAM = Object.freeze({
 
 export const AUDIO_HEADROOM = 80_000;
 
-// Sketch of a director, not a full one. A cut cannot land again until this elapses.
+// Fast-preset hold. The live clock is the director preset, not this number.
 export const MIN_HOLD_MS = 1_500;
 
 // How long a newly armed camera should be encoding before a cut is expected to be clean.
@@ -46,12 +48,24 @@ export function incomingBitrateCap(uplink) {
 }
 
 export function publicPolicy() {
+  const selected = PRESETS[DEFAULT_PRESET_ID];
   return {
     preview: PREVIEW,
     program: PROGRAM,
-    minHoldMs: MIN_HOLD_MS,
+    minHoldMs: selected.minHoldMs,
     prerollMs: PREROLL_MS,
     warmSlots: WARM_SLOTS,
     maxGuests: MAX_GUESTS,
+    defaultPreset: DEFAULT_PRESET_ID,
+    presets: Object.values(PRESETS).map((preset) => ({
+      id: preset.id,
+      label: preset.label,
+      name: preset.name,
+      minHoldMs: preset.minHoldMs,
+      cooldownMs: preset.cooldownMs,
+      hysteresisDb: preset.hysteresisDb,
+      minSpeechDb: preset.minSpeechDb,
+      sustainMs: preset.sustainMs,
+    })),
   };
 }

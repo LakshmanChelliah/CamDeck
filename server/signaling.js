@@ -112,5 +112,6 @@ async function dispatch(ws, msg, ctx) {
   if (msg.action === 'closeConsumer') return room.closeConsumer(peer, msg.consumerId);
   if (msg.action === 'arm') return room.arm(peer, msg.peerId);
   if (msg.action === 'cut') return room.cut(peer, msg.peerId);
+  if (msg.action === 'setPreset') return room.setPreset(peer, msg.presetId);
   throw new Error('unknown action');
 }

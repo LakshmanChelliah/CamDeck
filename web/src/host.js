@@ -25,6 +25,8 @@ const newRoom = document.querySelector('#new-room');
 const soundButton = document.querySelector('#sound');
 const status = document.querySelector('#status');
 const mix = document.querySelector('#mix');
+const pacingLine = document.querySelector('#pacing');
+const presetButtons = [...document.querySelectorAll('[data-preset]')];
 
 const names = new Map();
 const tiles = new Map();
@@ -38,13 +40,51 @@ const queue = [];
 let device = null;
 let recvTransport = null;
 let recvPromise = null;
-let switcher = { programPeerId: null, warmPeerId: null, minHoldMs: 1500, holdRemainingMs: 0 };
+let switcher = {
+  programPeerId: null,
+  warmPeerId: null,
+  presetId: 'podcast',
+  phase: 'idle',
+  everCut: false,
+  minHoldMs: 6000,
+  holdRemainingMs: 0,
+  cooldownMs: 3000,
+  cooldownRemainingMs: 0,
+};
 let holdUntil = 0;
+let cooldownUntil = 0;
 let prerollMs = 400;
 let inviteInfo = null;
 let replacing = false;
 let joined = false;
 let soundOn = false;
+
+function syncPacing() {
+  const now = Date.now();
+  if (switcher.phase === 'hold') {
+    holdUntil = now + (switcher.holdRemainingMs || 0);
+    cooldownUntil = holdUntil + (switcher.cooldownMs || 0);
+  } else if (switcher.phase === 'cooldown') {
+    holdUntil = 0;
+    cooldownUntil = now + (switcher.cooldownRemainingMs || 0);
+  } else {
+    holdUntil = 0;
+    cooldownUntil = 0;
+  }
+  renderPacing();
+}
+
+function renderPacing() {
+  const now = Date.now();
+  let text = 'Tap a camera to cut';
+  if (holdUntil > now) text = `Hold · ${Math.ceil((holdUntil - now) / 1000)}s`;
+  else if (cooldownUntil > now) text = `Cooldown · ${Math.ceil((cooldownUntil - now) / 1000)}s`;
+  else if (switcher.everCut || switcher.phase === 'ready') text = 'Ready';
+  if (pacingLine) pacingLine.textContent = text;
+  for (const button of presetButtons) {
+    button.setAttribute('aria-pressed', button.dataset.preset === (switcher.presetId || 'podcast') ? 'true' : 'false');
+  }
+}
 
 function setStatus(text) {
   status.textContent = text || '';
@@ -255,24 +295,19 @@ function renderTiles() {
 }
 
 function renderCutButton() {
-  const remaining = Math.max(0, holdUntil - Date.now());
   const armed = Boolean(switcher.warmPeerId);
+  cutButton.disabled = !armed;
   if (!armed) {
-    cutButton.disabled = true;
     cutButton.textContent = 'Cut';
+    renderPacing();
     return;
   }
-  if (remaining > 0) {
-    cutButton.disabled = true;
-    cutButton.textContent = `Hold ${(remaining / 1000).toFixed(1)}`;
-    return;
-  }
-  cutButton.disabled = false;
   const warm = slots.get(switcher.warmPeerId)?.querySelector('video');
   const ready = warm && warm.readyState >= 2 && warm.videoWidth > 0;
   const armedAt = Number(cutButton.dataset.armedAt || 0);
   const warming = !ready && armedAt && Date.now() - armedAt < prerollMs + 2000;
   cutButton.textContent = warming ? 'Warming' : 'Cut';
+  renderPacing();
 }
 
 async function maybeConsume(info) {
@@ -336,7 +371,7 @@ async function applyEvent(msg) {
   } else if (msg.event === 'switcher') {
     const previousWarm = switcher.warmPeerId;
     switcher = msg;
-    holdUntil = Date.now() + (msg.holdRemainingMs || 0);
+    syncPacing();
     if (msg.warmPeerId && msg.warmPeerId !== previousWarm) {
       cutButton.dataset.armedAt = String(Date.now());
     }
@@ -408,7 +443,7 @@ async function joinHost(creds) {
   device = new Device();
   await device.load({ routerRtpCapabilities: payload.rtpCapabilities });
   switcher = payload.switcher;
-  holdUntil = Date.now() + (payload.switcher.holdRemainingMs || 0);
+  syncPacing();
   for (const peer of payload.peers) ensureTile(peer.id, peer.name);
   for (const producer of payload.producers) known.set(producer.producerId, producer);
     joined = true;
@@ -449,12 +484,29 @@ async function arm(peerId) {
   }
 }
 
+async function choosePreset(id) {
+  try {
+    const data = await signal.request('setPreset', { presetId: id });
+    if (data.error) {
+      setStatus('Unknown preset');
+      return;
+    }
+    switcher = { ...switcher, ...data };
+    syncPacing();
+  } catch (error) {
+    setStatus(error.message);
+  }
+}
+
 async function cut(peerId) {
-  if (cutButton.disabled && peerId && roleOf(peerId) !== 'warm') return;
+  if (!switcher.warmPeerId) return;
   try {
     const data = await signal.request('cut', peerId ? { peerId } : {});
-    if (data.error === 'min-hold') {
-      holdUntil = Date.now() + data.retryAfterMs;
+    if (data.phase) {
+      switcher = { ...switcher, ...data };
+      syncPacing();
+    }
+    if (data.error === 'min-hold' || data.error === 'cooldown') {
       renderCutButton();
       return;
     }
@@ -468,6 +520,9 @@ async function cut(peerId) {
 
 signal.on(onEvent);
 cutButton.addEventListener('click', () => { void cut(); });
+for (const button of presetButtons) {
+  button.addEventListener('click', () => { void choosePreset(button.dataset.preset); });
+}
 createButton.addEventListener('click', () => { soundOn = true; void createRoom(); });
 inviteButton.addEventListener('click', openInvite);
 closeInvite.addEventListener('click', () => invite.close());
