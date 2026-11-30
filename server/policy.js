@@ -66,6 +66,8 @@ export function publicPolicy() {
       hysteresisDb: preset.hysteresisDb,
       minSpeechDb: preset.minSpeechDb,
       sustainMs: preset.sustainMs,
+      motionFloor: preset.motionFloor,
+      motionLead: preset.motionLead,
     })),
   };
 }
