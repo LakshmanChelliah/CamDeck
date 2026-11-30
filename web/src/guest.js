@@ -53,7 +53,8 @@ function renderTally() {
 
 function syncProgramEncoder() {
   if (!programProducer) return;
-  if (uplink.program) {
+  const hot = uplink.program || uplink.recording;
+  if (hot) {
     programProducer.resume();
     signal.request('resumeProducer', { producerId: programProducer.id }).catch(() => {});
   } else {

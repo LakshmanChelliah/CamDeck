@@ -134,20 +134,23 @@ export async function createRoom({ worker, config }) {
     if (closed) return;
     followMachineWarm(switcher.snapshot().warmPeerId);
     const view = switcher.snapshot();
+    const recordAll = egress.status().phase === 'recording' && egress.status().allCameras;
     for (const peer of peers.values()) {
       if (peer.role !== 'guest') continue;
       const uplink = uplinkFor(peer.id, view);
       const program = peer.producerBySource.get('program');
+      const keepPicture = uplink.program || recordAll;
       if (program && !program.closed) {
-        if (uplink.program) await program.resume();
+        if (keepPicture) await program.resume();
         else await program.pause();
       }
       if (!uplink.program) closeHostProgramConsumers(peer.id);
-      await setCap(peer, uplink);
-      send(peer, { event: 'uplink', ...uplink });
+      await setCap(peer, keepPicture ? { program: true } : uplink);
+      send(peer, { event: 'uplink', ...uplink, recording: recordAll });
     }
     emitHosts({ event: 'switcher', ...publicSwitcher() });
     await egress.sync(currentPlan());
+    await egress.syncCameras(cameraPlan());
   }
 
   // Joins, cuts, and publishes can overlap on the event loop. Apply one at a time
@@ -567,7 +570,13 @@ export async function createRoom({ worker, config }) {
 
   function recordingView() {
     const status = egress.status();
-    return { phase: status.phase, programPath: status.programPath || null };
+    return {
+      phase: status.phase,
+      allCameras: Boolean(status.allCameras),
+      programPath: status.programPath || null,
+      clockPath: status.clockPath || null,
+      t0: status.t0 || null,
+    };
   }
 
   function publishRecording() {
@@ -576,11 +585,28 @@ export async function createRoom({ worker, config }) {
     return view;
   }
 
+  function cameraPlan() {
+    const list = [];
+    for (const peer of peers.values()) {
+      if (peer.role !== 'guest') continue;
+      const program = peer.producerBySource.get('program');
+      const audio = peer.producerBySource.get('audio');
+      if (!program || program.closed || !audio || audio.closed) continue;
+      list.push({
+        peerId: peer.id,
+        name: peer.name,
+        programProducerId: program.id,
+        audioProducerId: audio.id,
+      });
+    }
+    return list;
+  }
+
   function record(peer) {
     if (peer.role !== 'host') throw new Error('only the host records');
     return enqueue(async () => {
       await egress.begin();
-      await egress.sync(currentPlan());
+      await applyHotStateBody();
       return publishRecording();
     });
   }
@@ -589,6 +615,15 @@ export async function createRoom({ worker, config }) {
     if (peer.role !== 'host') throw new Error('only the host records');
     return enqueue(async () => {
       await egress.end();
+      return publishRecording();
+    });
+  }
+
+  function setAllCameras(peer, enabled) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.setAllCameras(Boolean(enabled));
+      await applyHotStateBody();
       return publishRecording();
     });
   }
@@ -646,6 +681,7 @@ export async function createRoom({ worker, config }) {
     setPreset,
     record,
     stopRecord,
+    setAllCameras,
     noteMotion,
     removePeer,
     dump,

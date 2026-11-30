@@ -32,6 +32,7 @@ const presetButtons = [...document.querySelectorAll('[data-preset]')];
 const hostCameraButton = document.querySelector('#host-camera');
 const recordButton = document.querySelector('#record');
 const recordState = document.querySelector('#record-state');
+const allCamerasButton = document.querySelector('#all-cameras');
 
 const names = new Map();
 const tiles = new Map();
@@ -66,6 +67,7 @@ let soundOn = false;
 let selfCameraId = null;
 let hostCamera = null;
 let recordingPhase = 'prep';
+let saveAllCameras = false;
 
 function syncPacing() {
   const now = Date.now();
@@ -401,10 +403,12 @@ async function applyEvent(msg) {
     renderCutButton();
   } else if (msg.event === 'recording') {
     recordingPhase = msg.phase || 'prep';
+    saveAllCameras = Boolean(msg.allCameras);
     renderRecord();
   } else if (msg.event === 'roomClosed') {
     if (replacing) return;
     recordingPhase = 'prep';
+    saveAllCameras = false;
     renderRecord();
     resetMedia();
     sessionStorage.removeItem(storageKey);
@@ -465,6 +469,7 @@ async function joinHost(creds) {
   await device.load({ routerRtpCapabilities: payload.rtpCapabilities });
   switcher = payload.switcher;
   recordingPhase = payload.recording?.phase || 'prep';
+  saveAllCameras = Boolean(payload.recording?.allCameras);
   syncPacing();
   for (const peer of payload.peers) ensureTile(peer.id, peer.name);
   for (const producer of payload.producers) known.set(producer.producerId, producer);
@@ -523,10 +528,12 @@ async function choosePreset(id) {
 
 function renderRecord() {
   const on = recordingPhase === 'recording';
-  recordState.textContent = on ? 'Recording' : 'Prep';
+  recordState.textContent = on ? (saveAllCameras ? 'Recording all cameras' : 'Recording') : 'Prep';
   recordState.classList.toggle('is-recording', on);
   recordButton.textContent = on ? 'Stop' : 'Record';
   recordButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+  allCamerasButton.textContent = 'All cameras';
+  allCamerasButton.setAttribute('aria-pressed', saveAllCameras ? 'true' : 'false');
 }
 
 async function toggleRecord() {
@@ -539,6 +546,20 @@ async function toggleRecord() {
     setStatus(error.message);
   } finally {
     recordButton.disabled = false;
+  }
+}
+
+async function toggleAllCameras() {
+  allCamerasButton.disabled = true;
+  try {
+    const data = await signal.request('setAllCameras', { enabled: !saveAllCameras });
+    saveAllCameras = Boolean(data.allCameras);
+    recordingPhase = data.phase || recordingPhase;
+    renderRecord();
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    allCamerasButton.disabled = false;
   }
 }
 
@@ -612,6 +633,7 @@ signal.on(onEvent);
 cutButton.addEventListener('click', () => { void cut(); });
 hostCameraButton.addEventListener('click', () => { void toggleHostCamera(); });
 recordButton.addEventListener('click', () => { void toggleRecord(); });
+allCamerasButton.addEventListener('click', () => { void toggleAllCameras(); });
 for (const button of presetButtons) {
   button.addEventListener('click', () => { void choosePreset(button.dataset.preset); });
 }

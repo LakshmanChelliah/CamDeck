@@ -25,9 +25,10 @@ export function createHostCamera() {
 
   function syncProgram() {
     if (!programProducer || !signal) return;
-    if (uplink.program) programProducer.resume();
+    const hot = uplink.program || uplink.recording;
+    if (hot) programProducer.resume();
     else programProducer.pause();
-    const action = uplink.program ? 'resumeProducer' : 'pauseProducer';
+    const action = hot ? 'resumeProducer' : 'pauseProducer';
     signal.request(action, { producerId: programProducer.id }).catch(() => {});
   }
 

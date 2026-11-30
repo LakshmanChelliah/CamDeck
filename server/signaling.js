@@ -115,6 +115,7 @@ async function dispatch(ws, msg, ctx) {
   if (msg.action === 'setPreset') return room.setPreset(peer, msg.presetId);
   if (msg.action === 'record') return room.record(peer);
   if (msg.action === 'stopRecord') return room.stopRecord(peer);
+  if (msg.action === 'setAllCameras') return room.setAllCameras(peer, msg.enabled);
   if (msg.action === 'motion') return room.noteMotion(peer, msg.score);
   throw new Error('unknown action');
 }

@@ -274,6 +274,23 @@ h1 {
   border-color: var(--live);
 }
 
+#all-cameras {
+  min-height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+#all-cameras[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  border-color: var(--paper);
+}
+
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
