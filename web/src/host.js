@@ -30,6 +30,8 @@ const mix = document.querySelector('#mix');
 const pacingLine = document.querySelector('#pacing');
 const presetButtons = [...document.querySelectorAll('[data-preset]')];
 const hostCameraButton = document.querySelector('#host-camera');
+const recordButton = document.querySelector('#record');
+const recordState = document.querySelector('#record-state');
 
 const names = new Map();
 const tiles = new Map();
@@ -63,6 +65,7 @@ let joined = false;
 let soundOn = false;
 let selfCameraId = null;
 let hostCamera = null;
+let recordingPhase = 'prep';
 
 function syncPacing() {
   const now = Date.now();
@@ -396,8 +399,13 @@ async function applyEvent(msg) {
     }
     renderTiles();
     renderCutButton();
+  } else if (msg.event === 'recording') {
+    recordingPhase = msg.phase || 'prep';
+    renderRecord();
   } else if (msg.event === 'roomClosed') {
     if (replacing) return;
+    recordingPhase = 'prep';
+    renderRecord();
     resetMedia();
     sessionStorage.removeItem(storageKey);
     inviteInfo = null;
@@ -456,6 +464,7 @@ async function joinHost(creds) {
   device = new Device();
   await device.load({ routerRtpCapabilities: payload.rtpCapabilities });
   switcher = payload.switcher;
+  recordingPhase = payload.recording?.phase || 'prep';
   syncPacing();
   for (const peer of payload.peers) ensureTile(peer.id, peer.name);
   for (const producer of payload.producers) known.set(producer.producerId, producer);
@@ -467,6 +476,7 @@ async function joinHost(creds) {
     inviteInfo = await signal.request('invite');
     renderTiles();
     renderCutButton();
+    renderRecord();
   }
 
 async function createRoom() {
@@ -508,6 +518,27 @@ async function choosePreset(id) {
     syncPacing();
   } catch (error) {
     setStatus(error.message);
+  }
+}
+
+function renderRecord() {
+  const on = recordingPhase === 'recording';
+  recordState.textContent = on ? 'Recording' : 'Prep';
+  recordState.classList.toggle('is-recording', on);
+  recordButton.textContent = on ? 'Stop' : 'Record';
+  recordButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
+async function toggleRecord() {
+  recordButton.disabled = true;
+  try {
+    const data = await signal.request(recordingPhase === 'recording' ? 'stopRecord' : 'record');
+    recordingPhase = data.phase || 'prep';
+    renderRecord();
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    recordButton.disabled = false;
   }
 }
 
@@ -580,6 +611,7 @@ async function cut(peerId) {
 signal.on(onEvent);
 cutButton.addEventListener('click', () => { void cut(); });
 hostCameraButton.addEventListener('click', () => { void toggleHostCamera(); });
+recordButton.addEventListener('click', () => { void toggleRecord(); });
 for (const button of presetButtons) {
   button.addEventListener('click', () => { void choosePreset(button.dataset.preset); });
 }

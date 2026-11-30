@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { consumerSdp, primaryMime } from './sdp.js';
 
+export function shouldStartFfmpeg({ recording, videoProducerId }) {
+  return Boolean(recording && videoProducerId);
+}
+
 export function egressAction(prev, next) {
   if (!next.videoProducerId) return 'idle';
   const audioKey = next.audioProducerIds.join(',');
@@ -81,6 +85,9 @@ export function createEgress({ router, getProducer, url = '' }) {
   }
 
   let stopped = false;
+  let recording = false;
+  let sessionDir = null;
+  let programPath = null;
   let chain = Promise.resolve();
   let current = null;
   let ffmpeg = null;
@@ -97,12 +104,14 @@ export function createEgress({ router, getProducer, url = '' }) {
   function status() {
     return {
       enabled,
+      phase: recording ? 'recording' : 'prep',
       running: Boolean(ffmpeg && ffmpeg.exitCode === null && !ffmpeg.killed),
       restarts,
       swaps,
       lastAction,
       error,
-      output: enabled ? kind : null,
+      output: programPath ? 'file' : (enabled ? kind : null),
+      programPath,
     };
   }
 
@@ -160,7 +169,7 @@ export function createEgress({ router, getProducer, url = '' }) {
     return { port, transport, consumer, producerId: producer.id };
   }
 
-  function ffmpegArgs(videoPath, audioPaths) {
+  function ffmpegArgs(videoPath, audioPaths, outputPath) {
     const args = ['-y', '-loglevel', 'warning', '-nostdin'];
     const pushInput = (sdpPath) => {
       args.push(
@@ -188,7 +197,7 @@ export function createEgress({ router, getProducer, url = '' }) {
     }
     args.push('-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-g', '48');
     if (audioPaths.length) args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
-    args.push(...outputArgs(url));
+    args.push('-f', 'flv', outputPath);
     return args;
   }
 
@@ -216,7 +225,7 @@ export function createEgress({ router, getProducer, url = '' }) {
       audioPaths.push(audioPath);
     }
     stderr = '';
-    const proc = spawn('ffmpeg', ffmpegArgs(videoPath, audioPaths), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn('ffmpeg', ffmpegArgs(videoPath, audioPaths, programPath), { stdio: ['ignore', 'ignore', 'pipe'] });
     ffmpeg = proc;
     proc.stderr.on('data', (chunk) => {
       stderr = (stderr + chunk.toString()).slice(-4000);
@@ -247,9 +256,8 @@ export function createEgress({ router, getProducer, url = '' }) {
   }
 
   async function syncNow(plan) {
-    if (stopped) return;
-    if (!enabled) {
-      lastAction = 'idle';
+    if (stopped || !recording) {
+      if (!recording) lastAction = 'prep';
       return;
     }
     const action = egressAction(current, plan);
@@ -270,19 +278,60 @@ export function createEgress({ router, getProducer, url = '' }) {
       }
     }
     await stopFfmpeg();
-    if (stopped || !plan.videoProducerId) return;
+    if (stopped || !recording || !shouldStartFfmpeg({ recording, videoProducerId: plan.videoProducerId })) return;
     await startPipeline(plan);
     restarts += 1;
     lastAction = action === 'swap' ? 'restart' : action;
   }
 
   function sync(plan) {
-    if (stopped) return Promise.resolve();
+    if (stopped) return Promise.resolve(status());
     chain = chain.then(() => syncNow(plan)).catch((err) => {
       error = scrub(err.message || String(err), url);
       console.warn('[camdeck] egress:', error);
     });
-    return chain;
+    return chain.then(() => status());
+  }
+
+  function recordRoot() {
+    if (url && url.startsWith('file:')) {
+      const target = fileTarget(url);
+      const parent = target.endsWith('.flv') ? path.dirname(target) : target;
+      return path.join(parent, 'camdeck');
+    }
+    return path.join(os.tmpdir(), 'camdeck');
+  }
+
+  async function openSession() {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    sessionDir = path.join(recordRoot(), stamp);
+    await fs.mkdir(sessionDir, { recursive: true });
+    programPath = path.join(sessionDir, 'program.flv');
+  }
+
+  function begin() {
+    if (stopped || recording) return Promise.resolve(status());
+    recording = true;
+    chain = chain.then(async () => {
+      await openSession();
+    }).catch((err) => {
+      error = scrub(err.message || String(err), url);
+      console.warn('[camdeck] record:', error);
+    });
+    return chain.then(() => status());
+  }
+
+  function end() {
+    if (stopped || !recording) return Promise.resolve(status());
+    recording = false;
+    chain = chain.then(async () => {
+      await stopFfmpeg();
+      lastAction = 'prep';
+    }).catch((err) => {
+      error = scrub(err.message || String(err), url);
+      console.warn('[camdeck] record:', error);
+    });
+    return chain.then(() => status());
   }
 
   async function stop() {
@@ -295,5 +344,5 @@ export function createEgress({ router, getProducer, url = '' }) {
     }
   }
 
-  return { sync, status, stop };
+  return { sync, begin, end, status, stop };
 }

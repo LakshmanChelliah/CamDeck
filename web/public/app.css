@@ -240,6 +240,40 @@ h1 {
   border-color: var(--paper);
 }
 
+.record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+}
+
+#record-state {
+  min-width: 7.5rem;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+#record-state.is-recording { color: var(--live); }
+
+#record {
+  flex: 1;
+  min-height: 48px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+#record[aria-pressed="true"] {
+  background: var(--live);
+  color: white;
+  border-color: var(--live);
+}
+
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
