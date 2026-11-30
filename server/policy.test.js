@@ -22,9 +22,8 @@ test('the incoming cap matches the uplink role', () => {
   assert.ok(hot > cold);
 });
 
-test('manual cut enforces min-hold and swaps the warm slot', () => {
-  let nowMs = 10_000;
-  const switcher = createSwitcher({ now: () => nowMs, minHoldMs: 1500 });
+test('a cut swaps the warm slot as soon as the camera is armed', () => {
+  const switcher = createSwitcher();
   switcher.addPeer('a');
   switcher.addPeer('b');
   switcher.addPeer('c');
@@ -36,12 +35,8 @@ test('manual cut enforces min-hold and swaps the warm slot', () => {
   assert.equal(cut.error, undefined);
   assert.equal(cut.programPeerId, 'c');
   assert.equal(cut.warmPeerId, 'a');
-  nowMs += 500;
-  const held = switcher.cut('a');
-  assert.equal(held.error, 'min-hold');
-  assert.equal(held.retryAfterMs, 1000);
-  nowMs += 1000;
-  const back = switcher.cut();
+  const back = switcher.cut('a');
+  assert.equal(back.error, undefined);
   assert.equal(back.programPeerId, 'a');
   assert.equal(back.warmPeerId, 'c');
 });

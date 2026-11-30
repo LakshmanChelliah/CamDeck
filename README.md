@@ -1,6 +1,6 @@
 # CamDeck
 
-One room. One program out. Guests join from the phone browser with a QR code. The host sees a low-rate preview grid and cuts by hand. Microphones stay in the mix across a cut.
+One room. One program out. Guests join from the phone browser with a QR code. The host sees a low-rate preview grid. A deterministic director cuts when a camera stays louder, and the host can still cut by hand. Microphones stay in the mix across a cut.
 
 There is no app, no account, and no phone-to-phone mesh. One mediasoup worker inside this Node process is the SFU.
 
@@ -17,7 +17,7 @@ Open `https://127.0.0.1:4443`, accept the local certificate, and create a room. 
 ANNOUNCED_IP=127.0.0.1 npm start
 ```
 
-`npm test` checks the switcher, the bitrate cap, and that the mediasoup worker starts. `npm run smoke` drives three fake cameras in headless Chrome, cuts, and writes a short program file.
+`npm test` checks the director, the switcher, the bitrate cap, and that the mediasoup worker starts. `npm run smoke` drives three fake cameras in headless Chrome, cuts, and writes a short program file.
 
 ## Two phones
 
@@ -45,22 +45,23 @@ The server pauses a program producer that is neither live nor next, and it sets 
 
 Nothing on the server composites five full frames. A cut is a subscriber change: the armed picture is already decoding in the next thumbnail, and the monitor swaps elements.
 
-The director is a stub. `MIN_HOLD_MS` is 1.5 seconds. Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”); the cut is not refused just because that timer is running. The room holds at most six guests. One host. Refreshing the host page rejoins with the in-memory host key.
+The director listens to microphone energy and cuts when one camera stays louder than the program camera by the preset margin. It is not a model. Podcast/Chill waits, Hype/Sports cuts sooner, and Host-anchor asks for a wider margin. A manual cut still takes the armed camera immediately. Minimum hold, cooldown, and hysteresis apply only to the automatic cut. Changing preset does not cut.
 
-## One program egress
+Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”); a manual cut is not refused while that timer is running. The room holds at most six guests. One host. Refreshing the host page rejoins with the in-memory host key.
 
-Egress is off unless you set `EGRESS_URL`. One ffmpeg process, one destination:
+## Record the program
+
+Egress is off unless `EGRESS_URL` is a local file. One ffmpeg process writes the program picture and the guest mic mix:
 
 ```bash
 EGRESS_URL=file:/tmp/camdeck-program.flv npm start
-EGRESS_URL=rtmp://a.rtmp.youtube.com/live2/YOUR_STREAM_KEY npm start
 ```
 
-The stream key stays in the environment. Nothing in this repo is a YouTube account. The URL is not printed back by `/api/state`.
+The path has to be absolute. Create a room, join the cameras, and let the director cut (or cut by hand). Stop the process when the take is done so ffmpeg closes the file. Open it with `ffplay /tmp/camdeck-program.flv` or any player that reads FLV. The file is H264 video and AAC audio.
 
-ffmpeg transcodes the single program picture (H264 or VP8 in, H264 out) and mixes the guest mics. A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the stream. WHIP is not implemented.
+A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt and does not pop. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the file.
 
-If ffmpeg cannot follow the new video SSRC, the room keeps running and `/api/state` shows the egress error. The director’s browser mix does not depend on ffmpeg.
+Livestream is deferred: no RTMP, WHIP, YouTube, or OBS output in this proof. If ffmpeg cannot follow the new video SSRC, the room keeps running and `/api/state` shows the egress error. The director’s browser mix does not depend on ffmpeg.
 
 ## Why mediasoup in-process
 
@@ -76,11 +77,11 @@ LiveKit Cloud, or any hosted SFU, would need an account and a secret this repo d
 
 - Accounts, and any auth beyond the room code and the host key
 - Graphics burned into the program (the on-air lamp is only on the phone)
-- Auto-switching, shot detection, anything that picks a camera for you
+- Livestream to RTMP, WHIP, YouTube, or OBS
+- Shot detection, and any learned director
 - More than one room per process, more than one egress destination
 - Clip export, ISO recording, audio-follow-video crossfades
-- WHIP, TURN, and a publicly trusted certificate
-- A YouTube-specific setup flow
+- TURN, and a publicly trusted certificate
 
 ## Layout
 
