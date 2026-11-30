@@ -45,7 +45,9 @@ The server pauses a program producer that is neither live nor next, and it sets 
 
 Nothing on the server composites five full frames. A cut is a subscriber change: the armed picture is already decoding in the next thumbnail, and the monitor swaps elements.
 
-The director listens to microphone energy and cuts when one camera stays louder than the program camera by the preset margin. It is not a model. Podcast/Chill waits, Hype/Sports cuts sooner, and Host-anchor asks for a wider margin. A manual cut still takes the armed camera immediately. Minimum hold, cooldown, and hysteresis apply only to the automatic cut. Changing preset does not cut.
+The director listens to microphone energy and cuts when one camera stays louder than the program camera by the preset margin. It is not a model. When every microphone is under that preset's speech floor, the same hold, cooldown, and hysteresis can cut toward the low preview whose picture is changing. Each phone measures that as the mean absolute difference of coarse preview samples, on a 0–100 scale. Podcast/Chill waits, Hype/Sports cuts sooner, and Host-anchor asks for a wider margin. A manual cut still takes the armed camera immediately. Changing preset does not cut.
+
+Use this phone, above Cut, publishes the host phone into the room as a camera named Host. It stays off until that tap. Stop this phone unpublishes it. The show does not need it.
 
 Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”); a manual cut is not refused while that timer is running. The room holds at most six guests. One host. Refreshing the host page rejoins with the in-memory host key.
 

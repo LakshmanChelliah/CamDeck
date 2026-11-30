@@ -265,6 +265,13 @@ export async function createRoom({ worker, config }) {
     }
   }
 
+  function noteMotion(peer, score) {
+    if (peer.role !== 'guest') return { ok: false };
+    director.noteMotion(peer.id, score);
+    scheduleAuto();
+    return { ok: true };
+  }
+
   function scheduleAuto() {
     autoDirty = true;
     if (autoRunning || closed) return;
@@ -608,6 +615,7 @@ export async function createRoom({ worker, config }) {
     arm,
     cut,
     setPreset,
+    noteMotion,
     removePeer,
     dump,
     close,

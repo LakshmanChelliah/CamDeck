@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDirector, DEFAULT_PRESET_ID, MOTION_SCORE, PRESETS } from './director.js';
+import { createDirector, DEFAULT_PRESET_ID, MOTION_FLOOR, PRESETS } from './director.js';
 
 test('the three presets are fixed constants', () => {
   assert.equal(DEFAULT_PRESET_ID, 'podcast');
-  assert.equal(MOTION_SCORE, null);
+  assert.equal(MOTION_FLOOR, 8);
   assert.deepEqual(
     [PRESETS.podcast.name, PRESETS.hype.name, PRESETS['host-anchor'].name],
     ['Podcast/Chill', 'Hype/Sports', 'Host-anchor'],
@@ -67,7 +67,7 @@ test('an automatic cut is refused during hold, cooldown, and hysteresis', () => 
   });
   assert.equal(cut.action, 'cut');
   assert.equal(cut.reason, 'audio');
-  assert.equal(cut.motion, null);
+  assert.equal(cut.motion, 0);
 });
 
 test('a manual override is allowed inside hold, cooldown, and hysteresis', () => {
@@ -96,7 +96,7 @@ test('the loud camera is armed before it is cut, and a pinned next camera stays'
   });
   assert.equal(arm.action, 'arm');
   assert.equal(arm.peerId, 'b');
-  assert.equal(arm.motion, null);
+  assert.equal(arm.motion, 0);
 
   nowMs += 400;
   const waiting = director.decide({
@@ -163,6 +163,66 @@ test('host-anchor is stickier than podcast for the same margin', () => {
   });
   assert.equal(anchor.action, 'stay');
   assert.equal(anchor.reason, 'hysteresis');
+});
+
+test('motion cuts a quiet room only when no mic is over the speech floor', () => {
+  let nowMs = 0;
+  const director = createDirector({ now: () => nowMs, preset: 'hype', prerollMs: 400 });
+  director.replaceLevels(new Map([['a', -80], ['b', -80]]));
+  director.noteMotion('a', 2);
+  director.noteMotion('b', 30);
+  const early = director.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(early.action, 'wait');
+  assert.equal(early.reason, 'sustain');
+  nowMs = 400;
+  const cut = director.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(cut.action, 'cut');
+  assert.equal(cut.reason, 'motion');
+  assert.equal(cut.motion, 30);
+  const open = director.gate({ manual: false, peerId: 'b', programPeerId: 'a', peerIds: ['a', 'b'] });
+  assert.equal(open.ok, true);
+
+  director.noteCut();
+  nowMs = 500;
+  director.replaceLevels(new Map([['a', -80], ['b', -80]]));
+  director.noteMotion('b', 40);
+  const held = director.gate({ manual: false, peerId: 'b', programPeerId: 'a', peerIds: ['a', 'b'] });
+  assert.equal(held.error, 'min-hold');
+
+  nowMs = 3_000;
+  director.replaceLevels(new Map([['a', -80], ['b', -80]]));
+  director.noteMotion('a', 20);
+  director.noteMotion('b', 22);
+  const close = director.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: 0,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(close.action, 'stay');
+  assert.equal(close.reason, 'hysteresis');
+
+  director.replaceLevels(new Map([['a', -30], ['b', -70]]));
+  director.noteMotion('a', 2);
+  director.noteMotion('b', 40);
+  const speaking = director.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(speaking.action, 'stay');
+  assert.equal(speaking.reason, 'hysteresis');
 });
 
 test('changing preset retimes the gates and does not count as a cut', () => {

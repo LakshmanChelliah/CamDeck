@@ -1,4 +1,6 @@
 import { Device } from 'mediasoup-client';
+import { mediaError } from './camera.js';
+import { createHostCamera } from './host-camera.js';
 import { connectSignal } from './signal.js';
 
 const signal = connectSignal();
@@ -27,6 +29,7 @@ const status = document.querySelector('#status');
 const mix = document.querySelector('#mix');
 const pacingLine = document.querySelector('#pacing');
 const presetButtons = [...document.querySelectorAll('[data-preset]')];
+const hostCameraButton = document.querySelector('#host-camera');
 
 const names = new Map();
 const tiles = new Map();
@@ -58,6 +61,8 @@ let inviteInfo = null;
 let replacing = false;
 let joined = false;
 let soundOn = false;
+let selfCameraId = null;
+let hostCamera = null;
 
 function syncPacing() {
   const now = Date.now();
@@ -109,6 +114,7 @@ function saveCreds(creds) {
 }
 
 function resetMedia() {
+  stopHostCamera();
   try { recvTransport?.close(); } catch { /* already closed */ }
   device = null;
   recvTransport = null;
@@ -312,6 +318,7 @@ function renderCutButton() {
 
 async function maybeConsume(info) {
   if (!device) return;
+  if (info.source === 'audio' && info.peerId && info.peerId === selfCameraId) return;
   if (info.source === 'program' && !isHot(info.peerId)) return;
   if (consumers.has(info.producerId) || pending.has(info.producerId)) return;
   pending.add(info.producerId);
@@ -355,6 +362,12 @@ async function applyEvent(msg) {
     renderTiles();
     if (invite.open && tiles.size === 1) invite.close();
   } else if (msg.event === 'peerLeft') {
+    if (msg.peerId === selfCameraId) {
+      selfCameraId = null;
+      if (hostCamera?.running) hostCamera.stop();
+      hostCamera = null;
+      renderHostCamera();
+    }
     dropPeer(msg.peerId);
   } else if (msg.event === 'producer') {
     known.set(msg.producerId, msg);
@@ -498,6 +511,52 @@ async function choosePreset(id) {
   }
 }
 
+function renderHostCamera() {
+  const on = Boolean(hostCamera?.running);
+  hostCameraButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+  hostCameraButton.textContent = on ? 'Stop this phone' : 'Use this phone';
+}
+
+function stopHostCamera() {
+  const camera = hostCamera;
+  hostCamera = null;
+  selfCameraId = null;
+  camera?.stop();
+  if (hostCameraButton) renderHostCamera();
+}
+
+async function toggleHostCamera() {
+  if (hostCamera?.running) {
+    stopHostCamera();
+    return;
+  }
+  if (!inviteInfo?.roomId) return;
+  const camera = createHostCamera();
+  hostCamera = camera;
+  hostCameraButton.disabled = true;
+  try {
+    const hello = await signal.welcome;
+    const id = await camera.start({
+      roomId: inviteInfo.roomId,
+      policy: hello.policy,
+      onPeer: (peerId) => { selfCameraId = peerId; },
+    });
+    if (hostCamera !== camera) return;
+    if (!id) {
+      stopHostCamera();
+      return;
+    }
+    renderHostCamera();
+    setStatus('');
+  } catch (error) {
+    if (hostCamera !== camera) return;
+    stopHostCamera();
+    setStatus(mediaError(error));
+  } finally {
+    hostCameraButton.disabled = false;
+  }
+}
+
 async function cut(peerId) {
   if (!switcher.warmPeerId) return;
   try {
@@ -520,6 +579,7 @@ async function cut(peerId) {
 
 signal.on(onEvent);
 cutButton.addEventListener('click', () => { void cut(); });
+hostCameraButton.addEventListener('click', () => { void toggleHostCamera(); });
 for (const button of presetButtons) {
   button.addEventListener('click', () => { void choosePreset(button.dataset.preset); });
 }
