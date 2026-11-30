@@ -236,9 +236,8 @@ try {
   await ui.stop();
 }
 
-const egressFile = path.join(os.tmpdir(), 'camdeck-smoke.flv');
-fs.rmSync(egressFile, { force: true });
-const egress = startServer({ EGRESS_URL: `file:${egressFile}` });
+const egressFileHolder = { path: '' };
+const egress = startServer({ EGRESS_URL: `file:${path.join(os.tmpdir(), 'camdeck-smoke.flv')}` });
 try {
   const origin = await egress.origin;
   const browser = await launchBrowser();
@@ -247,23 +246,45 @@ try {
     await host.setViewport({ width: 390, height: 844 });
     await host.goto(origin, { waitUntil: 'domcontentloaded' });
     await host.waitForFunction(() => document.documentElement.dataset.camdeck === 'host', poll);
+    console.log('egress: page up');
     await host.click('#create');
     await host.waitForFunction(() => document.querySelector('#join-url')?.value.includes('/g/'), poll);
-    const joinUrl = await host.$eval('#join-url', (input) => input.value);
+    console.log('egress: room created');
+    await host.evaluate(() => {
+      document.querySelector('#close-invite')?.click();
+      document.querySelector('#invite')?.close();
+    });
+    const joinUrl = await host.evaluate(() => document.querySelector('#join-url').value);
     const guest = await browser.newPage();
     await guest.goto(joinUrl, { waitUntil: 'domcontentloaded' });
     await guest.waitForFunction(() => document.documentElement.dataset.camdeck === 'guest', poll);
     await guest.type('#name', 'Program');
     await guest.click('#start');
     await guest.waitForFunction(() => document.body.dataset.role === 'program', poll);
-    await waitFor(async () => {
+    console.log('egress: guest live');
+    const prep = await getJson(`${origin}/api/state`);
+    if (prep.egress?.phase !== 'prep' || prep.egress?.running) {
+      throw new Error(`ffmpeg started before Record: ${JSON.stringify(prep.egress)}`);
+    }
+    await host.evaluate(() => document.querySelector('#record').click());
+    await host.waitForFunction(() => document.querySelector('#record-state')?.textContent === 'Recording', poll);
+    const recorded = await waitFor(async () => {
       const state = await getJson(`${origin}/api/state`);
-      return state.egress?.running ? state : null;
+      if (state.egress?.phase !== 'recording' || !state.egress?.running || !state.egress?.programPath) return null;
+      return state;
     }, 'egress process', 20000);
+    const egressFile = recorded.egress.programPath;
+    egressFileHolder.path = egressFile;
+    console.log('egress: recording', egressFile);
     await waitFor(async () => {
       if (!fs.existsSync(egressFile) || fs.statSync(egressFile).size < 20000) return null;
       return fs.statSync(egressFile).size;
     }, 'egress bytes', 20000);
+    await host.evaluate(() => document.querySelector('#record').click());
+    await host.waitForFunction(() => document.querySelector('#record-state')?.textContent === 'Prep', poll);
+    const stopped = await getJson(`${origin}/api/state`);
+    if (stopped.egress?.running) throw new Error('Stop left ffmpeg running');
+    if (stopped.egress?.phase !== 'prep') throw new Error(`expected prep, saw ${stopped.egress?.phase}`);
   } finally {
     await browser.close();
   }
@@ -272,8 +293,8 @@ try {
 }
 
 const probe = await execFileAsync('ffprobe', [
-  '-hide_banner', '-show_streams', '-of', 'compact', egressFile,
+  '-hide_banner', '-show_streams', '-of', 'compact', egressFileHolder.path,
 ], { encoding: 'utf8' });
 if (!probe.stdout.includes('codec_name=h264')) throw new Error(`egress has no video\n${probe.stdout}`);
 if (!probe.stdout.includes('codec_name=aac')) throw new Error(`egress has no audio\n${probe.stdout}`);
-console.log(JSON.stringify({ phase: 'egress', bytes: fs.statSync(egressFile).size, streams: 'h264+aac' }));
+console.log(JSON.stringify({ phase: 'egress', bytes: fs.statSync(egressFileHolder.path).size, streams: 'h264+aac' }));

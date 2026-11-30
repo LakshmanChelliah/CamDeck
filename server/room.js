@@ -386,6 +386,7 @@ export async function createRoom({ worker, config }) {
     if (role === 'guest') payload.uplink = uplink;
     if (role === 'host') {
       payload.switcher = publicSwitcher();
+      payload.recording = { phase: egress.status().phase };
       payload.peers = [...peers.values()].filter((item) => item.role === 'guest').map((item) => ({
         id: item.id,
         name: item.name,
@@ -564,6 +565,34 @@ export async function createRoom({ worker, config }) {
     });
   }
 
+  function recordingView() {
+    const status = egress.status();
+    return { phase: status.phase, programPath: status.programPath || null };
+  }
+
+  function publishRecording() {
+    const view = recordingView();
+    emitHosts({ event: 'recording', ...view });
+    return view;
+  }
+
+  function record(peer) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.begin();
+      await egress.sync(currentPlan());
+      return publishRecording();
+    });
+  }
+
+  function stopRecord(peer) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.end();
+      return publishRecording();
+    });
+  }
+
   function dump() {
     const view = publicSwitcher();
     return {
@@ -615,6 +644,8 @@ export async function createRoom({ worker, config }) {
     arm,
     cut,
     setPreset,
+    record,
+    stopRecord,
     noteMotion,
     removePeer,
     dump,

@@ -53,15 +53,15 @@ Arming a camera is the pre-roll (`PREROLL_MS` is 400 ms, shown as “Warming”)
 
 ## Record the program
 
-Egress is off unless `EGRESS_URL` is a local file. One ffmpeg process writes the program picture and the guest mic mix:
+The room starts in prep. The grid and the director run, and ffmpeg does not start. Tap **Record** to write the switched program on this computer. Tap **Stop** to close the file and return to prep.
+
+Each take is a new folder under the directory of `EGRESS_URL` when that is a `file:` path, or under the system temp directory otherwise:
 
 ```bash
 EGRESS_URL=file:/tmp/camdeck-program.flv npm start
 ```
 
-The path has to be absolute. Create a room, join the cameras, and let the director cut (or cut by hand). Stop the process when the take is done so ffmpeg closes the file. Open it with `ffplay /tmp/camdeck-program.flv` or any player that reads FLV. The file is H264 video and AAC audio.
-
-A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt and does not pop. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the file.
+The file inside the take is `program.flv` (H264 and AAC). A cut points a new video RTP stream at the same port and does not restart ffmpeg, so the audio mix is not rebuilt and does not pop. A guest joining or leaving changes the mic set and restarts ffmpeg; that moment can blip the file.
 
 Livestream is deferred: no RTMP, WHIP, YouTube, or OBS output in this proof. If ffmpeg cannot follow the new video SSRC, the room keeps running and `/api/state` shows the egress error. The director’s browser mix does not depend on ffmpeg.
 
