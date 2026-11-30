@@ -20,6 +20,8 @@ export const PRESETS = Object.freeze({
     hysteresisDb: 8,
     minSpeechDb: -45,
     sustainMs: 1_200,
+    motionFloor: 8,
+    motionLead: 8,
   }),
   hype: Object.freeze({
     id: 'hype',
@@ -30,6 +32,8 @@ export const PRESETS = Object.freeze({
     hysteresisDb: 3,
     minSpeechDb: -50,
     sustainMs: 400,
+    motionFloor: 8,
+    motionLead: 3,
   }),
   'host-anchor': Object.freeze({
     id: 'host-anchor',
@@ -40,6 +44,20 @@ export const PRESETS = Object.freeze({
     hysteresisDb: 12,
     minSpeechDb: -42,
     sustainMs: 1_800,
+    motionFloor: 8,
+    motionLead: 12,
+  }),
+  game: Object.freeze({
+    id: 'game',
+    label: 'Game',
+    name: 'Game',
+    minHoldMs: 1_200,
+    cooldownMs: 600,
+    hysteresisDb: 3,
+    minSpeechDb: -50,
+    sustainMs: 400,
+    motionFloor: 4,
+    motionLead: 2,
   }),
 });
 
@@ -160,7 +178,9 @@ export function createDirector({
       }
     }
     const marginDb = bestId ? best - programScore : 0;
-    const moving = Boolean(bestId) && best >= MOTION_FLOOR && marginDb >= active.hysteresisDb;
+    const floor = active.motionFloor ?? MOTION_FLOOR;
+    const lead = active.motionLead ?? active.hysteresisDb;
+    const moving = Boolean(bestId) && best >= floor && marginDb >= lead;
     if (!moving) clearMotionLeader();
     else if (bestId !== motionLeaderId) {
       motionLeaderId = bestId;

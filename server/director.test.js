@@ -6,9 +6,13 @@ test('the three presets are fixed constants', () => {
   assert.equal(DEFAULT_PRESET_ID, 'podcast');
   assert.equal(MOTION_FLOOR, 8);
   assert.deepEqual(
-    [PRESETS.podcast.name, PRESETS.hype.name, PRESETS['host-anchor'].name],
-    ['Podcast/Chill', 'Hype/Sports', 'Host-anchor'],
+    [PRESETS.podcast.name, PRESETS.hype.name, PRESETS['host-anchor'].name, PRESETS.game.name],
+    ['Podcast/Chill', 'Hype/Sports', 'Host-anchor', 'Game'],
   );
+  assert.equal(PRESETS.podcast.label, 'Podcast');
+  assert.equal(PRESETS.hype.label, 'Hype');
+  assert.equal(PRESETS['host-anchor'].label, 'Host-anchor');
+  assert.equal(PRESETS.game.label, 'Game');
   assert.equal(PRESETS.podcast.minHoldMs, 6_000);
   assert.equal(PRESETS.podcast.cooldownMs, 3_000);
   assert.equal(PRESETS.podcast.hysteresisDb, 8);
@@ -24,6 +28,23 @@ test('the three presets are fixed constants', () => {
   assert.equal(PRESETS['host-anchor'].hysteresisDb, 12);
   assert.equal(PRESETS['host-anchor'].minSpeechDb, -42);
   assert.equal(PRESETS['host-anchor'].sustainMs, 1_800);
+  assert.equal(PRESETS.podcast.motionFloor, 8);
+  assert.equal(PRESETS.podcast.motionLead, 8);
+  assert.equal(PRESETS.hype.motionFloor, 8);
+  assert.equal(PRESETS.hype.motionLead, 3);
+  assert.equal(PRESETS['host-anchor'].motionFloor, 8);
+  assert.equal(PRESETS['host-anchor'].motionLead, 12);
+  assert.equal(PRESETS.game.minHoldMs, 1_200);
+  assert.equal(PRESETS.game.cooldownMs, 600);
+  assert.equal(PRESETS.game.hysteresisDb, 3);
+  assert.equal(PRESETS.game.minSpeechDb, -50);
+  assert.equal(PRESETS.game.sustainMs, 400);
+  assert.equal(PRESETS.game.motionFloor, 4);
+  assert.equal(PRESETS.game.motionLead, 2);
+  assert.ok(PRESETS.game.minHoldMs < PRESETS.hype.minHoldMs);
+  assert.ok(PRESETS.game.cooldownMs < PRESETS.hype.cooldownMs);
+  assert.ok(PRESETS.game.motionFloor < PRESETS.hype.motionFloor);
+  assert.ok(PRESETS.game.motionLead < PRESETS.hype.motionLead);
   assert.ok(PRESETS.hype.minHoldMs < PRESETS['host-anchor'].minHoldMs);
   assert.ok(PRESETS['host-anchor'].minHoldMs < PRESETS.podcast.minHoldMs);
   assert.ok(PRESETS.hype.hysteresisDb < PRESETS.podcast.hysteresisDb);
@@ -216,6 +237,68 @@ test('motion cuts a quiet room only when no mic is over the speech floor', () =>
   director.noteMotion('a', 2);
   director.noteMotion('b', 40);
   const speaking = director.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(speaking.action, 'stay');
+  assert.equal(speaking.reason, 'hysteresis');
+});
+
+test('game cuts on a small motion lead that hype still ignores', () => {
+  let nowMs = 0;
+  const hype = createDirector({ now: () => nowMs, preset: 'hype', prerollMs: 0 });
+  hype.replaceLevels(new Map([['a', -80], ['b', -80]]));
+  hype.noteMotion('a', 2);
+  hype.noteMotion('b', 5);
+  nowMs = 400;
+  const ignored = hype.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(ignored.action, 'stay');
+
+  const game = createDirector({ now: () => nowMs, preset: 'game', prerollMs: 0 });
+  game.replaceLevels(new Map([['a', -80], ['b', -80]]));
+  game.noteMotion('a', 2);
+  game.noteMotion('b', 5);
+  const early = game.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(early.action, 'wait');
+  assert.equal(early.reason, 'sustain');
+  nowMs += 400;
+  const cut = game.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(cut.action, 'cut');
+  assert.equal(cut.reason, 'motion');
+  assert.equal(cut.motion, 5);
+
+  game.noteMotion('a', 4);
+  game.noteMotion('b', 5);
+  const thin = game.decide({
+    programPeerId: 'a',
+    warmPeerId: 'b',
+    warmSince: -1_000,
+    peerIds: ['a', 'b'],
+  });
+  assert.equal(thin.action, 'stay');
+  assert.equal(thin.reason, 'hysteresis');
+
+  game.replaceLevels(new Map([['a', -30], ['b', -70]]));
+  game.noteMotion('a', 1);
+  game.noteMotion('b', 40);
+  const speaking = game.decide({
     programPeerId: 'a',
     warmPeerId: 'b',
     warmSince: -1_000,
