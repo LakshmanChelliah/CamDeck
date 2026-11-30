@@ -1,5 +1,6 @@
 import { Device } from 'mediasoup-client';
 import { captureCamera, lowRatePreview, mediaError } from './camera.js';
+import { createMotionSender } from '../../server/motion.js';
 import { connectSignal } from './signal.js';
 
 const signal = connectSignal();
@@ -36,6 +37,9 @@ let previewProducer = null;
 let programProducer = null;
 let joinedRoom = false;
 let leaving = false;
+const sendMotion = createMotionSender((score) => {
+  signal.request('motion', { score }).catch(() => {});
+});
 
 function setStatus(text) {
   status.textContent = text || '';
@@ -130,7 +134,7 @@ async function publish(stream) {
     appData: { source: 'audio' },
   });
 
-  preview = lowRatePreview(selfVideo, policy.preview);
+  preview = lowRatePreview(selfVideo, policy.preview, sendMotion);
   previewProducer = await produceVideo('preview', preview.track, policy.preview);
   // The preview canvas reads the original track. Pause must disable a clone,
   // or the cold camera's grid tile goes black along with the 720p encode.
@@ -193,7 +197,7 @@ flipButton.addEventListener('click', async () => {
     selfVideo.srcObject = new MediaStream([videoTrack, audioTrack].filter(Boolean));
     await selfVideo.play();
     const previousPreview = preview;
-    preview = lowRatePreview(selfVideo, policy.preview);
+    preview = lowRatePreview(selfVideo, policy.preview, sendMotion);
     await previewProducer.replaceTrack({ track: preview.track });
     await programProducer.replaceTrack({ track: programTrack });
     previousPreview?.stop();

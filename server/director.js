@@ -1,11 +1,14 @@
 // Deterministic pacing. No model, no learned director.
 // Loudness is mediasoup's audio-level observer (dBov, higher is louder).
-// There is no cheap motion score: the server never decodes preview frames.
+// Motion is the mean absolute change of the low preview, 0–100, measured on the phone.
+// Speech above the floor owns the cut. Motion is only the fallback when no mic clears it.
 // Presets are constants. Picking one does not cut and does not change who is on program.
+
+import { MOTION_FLOOR } from './motion.js';
 
 export const SILENCE_DB = -127;
 export const LEVEL_TTL_MS = 1000;
-export const MOTION_SCORE = null;
+export { MOTION_FLOOR };
 
 export const PRESETS = Object.freeze({
   podcast: Object.freeze({
@@ -50,11 +53,14 @@ export function createDirector({
   let active = PRESETS[preset] || PRESETS[DEFAULT_PRESET_ID];
   let everCut = false;
   let lastCutAt = 0;
-  let leaderId = null;
-  let leaderSince = 0;
   let levels = new Map();
   let hasSample = false;
   let sampleAt = 0;
+  let audioLeaderId = null;
+  let audioLeaderSince = 0;
+  let motionLeaderId = null;
+  let motionLeaderSince = 0;
+  const motion = new Map();
 
   function phase(t = now()) {
     if (!everCut) return { phase: 'idle', holdRemainingMs: 0, cooldownRemainingMs: 0 };
@@ -90,12 +96,30 @@ export function createDirector({
     return hasSample && (t - sampleAt) <= LEVEL_TTL_MS;
   }
 
-  function challenger(programPeerId, peerIds, t) {
-    if (!fresh(t)) {
-      leaderId = null;
-      leaderSince = 0;
-      return { peerId: null, marginDb: 0, sustained: false, speaking: false, fresh: false };
+  function clearAudioLeader() {
+    audioLeaderId = null;
+    audioLeaderSince = 0;
+  }
+
+  function clearMotionLeader() {
+    motionLeaderId = null;
+    motionLeaderSince = 0;
+  }
+
+  function aboveFloor(peerIds) {
+    for (const id of peerIds) {
+      if ((levels.get(id) ?? SILENCE_DB) >= active.minSpeechDb) return true;
     }
+    return false;
+  }
+
+  function motionScore(id, t) {
+    const entry = motion.get(id);
+    if (!entry || t - entry.at > LEVEL_TTL_MS) return 0;
+    return entry.score;
+  }
+
+  function audioLead(programPeerId, peerIds, t) {
     const programDb = levels.get(programPeerId) ?? SILENCE_DB;
     let bestId = null;
     let bestDb = SILENCE_DB;
@@ -109,15 +133,61 @@ export function createDirector({
     }
     const marginDb = bestId ? bestDb - programDb : 0;
     const speaking = Boolean(bestId) && bestDb >= active.minSpeechDb && marginDb >= active.hysteresisDb;
-    if (!speaking) {
-      leaderId = null;
-      leaderSince = 0;
-    } else if (bestId !== leaderId) {
-      leaderId = bestId;
-      leaderSince = t;
+    if (!speaking) clearAudioLeader();
+    else if (bestId !== audioLeaderId) {
+      audioLeaderId = bestId;
+      audioLeaderSince = t;
     }
-    const sustained = speaking && (t - leaderSince) >= active.sustainMs;
-    return { peerId: speaking ? bestId : null, marginDb, sustained, speaking, fresh: true };
+    const sustained = speaking && (t - audioLeaderSince) >= active.sustainMs;
+    return {
+      peerId: speaking ? bestId : null,
+      marginDb,
+      sustained,
+      score: bestId ? motionScore(bestId, t) : 0,
+    };
+  }
+
+  function motionLead(programPeerId, peerIds, t) {
+    const programScore = motionScore(programPeerId, t);
+    let bestId = null;
+    let best = -1;
+    for (const id of peerIds) {
+      if (id === programPeerId) continue;
+      const score = motionScore(id, t);
+      if (score > best) {
+        best = score;
+        bestId = id;
+      }
+    }
+    const marginDb = bestId ? best - programScore : 0;
+    const moving = Boolean(bestId) && best >= MOTION_FLOOR && marginDb >= active.hysteresisDb;
+    if (!moving) clearMotionLeader();
+    else if (bestId !== motionLeaderId) {
+      motionLeaderId = bestId;
+      motionLeaderSince = t;
+    }
+    const sustained = moving && (t - motionLeaderSince) >= active.sustainMs;
+    return {
+      peerId: moving ? bestId : null,
+      marginDb,
+      sustained,
+      score: moving ? best : 0,
+    };
+  }
+
+  // Speech owns the decision whenever any mic is over the floor.
+  // Motion runs only when that test fails for every mic.
+  function choose(programPeerId, peerIds, t) {
+    if (!fresh(t)) {
+      clearAudioLeader();
+      return { fresh: false, reason: 'audio', lead: { peerId: null, marginDb: 0, sustained: false, score: 0 } };
+    }
+    if (aboveFloor(peerIds)) {
+      clearMotionLeader();
+      return { fresh: true, reason: 'audio', lead: audioLead(programPeerId, peerIds, t) };
+    }
+    clearAudioLeader();
+    return { fresh: true, reason: 'motion', lead: motionLead(programPeerId, peerIds, t) };
   }
 
   function decision(action, reason, pacing, lead, peerId = null) {
@@ -129,8 +199,22 @@ export function createDirector({
       holdRemainingMs: pacing.holdRemainingMs,
       cooldownRemainingMs: pacing.cooldownRemainingMs,
       marginDb: lead ? lead.marginDb : 0,
-      motion: MOTION_SCORE,
+      motion: lead ? lead.score : 0,
     };
+  }
+
+  function act(choice, pacing, t, { warmPeerId, warmSince, warmPinned }) {
+    const { lead } = choice;
+    if (!choice.fresh) return decision('stay', 'silence', pacing, lead);
+    if (!lead.peerId) return decision('stay', 'hysteresis', pacing, lead);
+    if (warmPinned && lead.peerId !== warmPeerId) return decision('stay', 'pinned', pacing, lead);
+    if (warmPeerId !== lead.peerId) return decision('arm', choice.reason, pacing, lead, lead.peerId);
+    if (!lead.sustained) return decision('wait', 'sustain', pacing, lead, lead.peerId);
+    if (pacing.phase === 'hold') return decision('wait', 'hold', pacing, lead, lead.peerId);
+    if (pacing.phase === 'cooldown') return decision('wait', 'cooldown', pacing, lead, lead.peerId);
+    const warmed = Boolean(warmSince) && (t - warmSince) >= prerollMs;
+    if (!warmed) return decision('wait', 'preroll', pacing, lead, lead.peerId);
+    return decision('cut', choice.reason, pacing, lead, lead.peerId);
   }
 
   return {
@@ -140,24 +224,28 @@ export function createDirector({
       if (!next) return null;
       if (next.id !== active.id) {
         active = next;
-        leaderId = null;
-        leaderSince = 0;
+        clearAudioLeader();
+        clearMotionLeader();
       }
       return snapshot();
     },
     noteCut() {
       everCut = true;
       lastCutAt = now();
-      leaderId = null;
-      leaderSince = 0;
+      clearAudioLeader();
+      clearMotionLeader();
       return snapshot();
     },
     forgetPeer(id) {
       levels.delete(id);
-      if (leaderId === id) {
-        leaderId = null;
-        leaderSince = 0;
-      }
+      motion.delete(id);
+      if (audioLeaderId === id) clearAudioLeader();
+      if (motionLeaderId === id) clearMotionLeader();
+    },
+    noteMotion(peerId, score) {
+      const value = Math.max(0, Math.min(100, Math.round(Number(score))));
+      if (!peerId || !Number.isFinite(value)) return;
+      motion.set(peerId, { score: value, at: now() });
     },
     replaceLevels(sample) {
       levels = new Map();
@@ -179,11 +267,11 @@ export function createDirector({
       if (pacing.phase === 'cooldown') {
         return { ok: false, error: 'cooldown', retryAfterMs: pacing.cooldownRemainingMs };
       }
-      const lead = challenger(programPeerId, peerIds, t);
-      if (!lead.sustained || lead.peerId !== peerId) {
-        return { ok: false, error: 'hysteresis', marginDb: lead.marginDb };
+      const choice = choose(programPeerId, peerIds, t);
+      if (!choice.lead.sustained || choice.lead.peerId !== peerId) {
+        return { ok: false, error: 'hysteresis', marginDb: choice.lead.marginDb };
       }
-      return { ok: true, marginDb: lead.marginDb };
+      return { ok: true, marginDb: choice.lead.marginDb };
     },
     decide({
       programPeerId = null,
@@ -193,18 +281,7 @@ export function createDirector({
       peerIds = [],
     } = {}) {
       const t = now();
-      const pacing = phase(t);
-      const lead = challenger(programPeerId, peerIds, t);
-      if (!lead.fresh) return decision('stay', 'silence', pacing, lead);
-      if (!lead.speaking) return decision('stay', 'hysteresis', pacing, lead);
-      if (warmPinned && lead.peerId !== warmPeerId) return decision('stay', 'pinned', pacing, lead);
-      if (warmPeerId !== lead.peerId) return decision('arm', 'audio', pacing, lead, lead.peerId);
-      if (!lead.sustained) return decision('wait', 'sustain', pacing, lead, lead.peerId);
-      if (pacing.phase === 'hold') return decision('wait', 'hold', pacing, lead, lead.peerId);
-      if (pacing.phase === 'cooldown') return decision('wait', 'cooldown', pacing, lead, lead.peerId);
-      const warmed = Boolean(warmSince) && (t - warmSince) >= prerollMs;
-      if (!warmed) return decision('wait', 'preroll', pacing, lead, lead.peerId);
-      return decision('cut', 'audio', pacing, lead, lead.peerId);
+      return act(choose(programPeerId, peerIds, t), phase(t), t, { warmPeerId, warmSince, warmPinned });
     },
   };
 }

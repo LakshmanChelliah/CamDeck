@@ -223,6 +223,23 @@ h1 {
   color: var(--text);
 }
 
+#host-camera {
+  width: 100%;
+  margin: 8px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  min-height: 48px;
+  font-size: 17px;
+}
+
+#host-camera[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  border-color: var(--paper);
+}
+
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
