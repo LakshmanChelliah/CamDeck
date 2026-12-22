@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14120e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="format-detection" content="telephone=no">
+  <title>CamDeck camera</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%2314120e' width='32' height='32'/%3E%3Crect fill='%23e23b2f' x='7' y='7' width='18' height='18'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/public/app.css">
+</head>
+<body class="guest">
+  <video id="self" autoplay muted playsinline></video>
+  <div id="tally" class="guest-tally">Camera</div>
+  <form id="join-form" class="join-card">
+    <p class="kicker">CamDeck</p>
+    <h1>Send this camera</h1>
+    <div id="code-field">
+      <label for="code">Room code</label>
+      <input id="code" name="code" autocapitalize="none" autocomplete="off" inputmode="text" maxlength="12">
+    </div>
+    <label for="name">Name</label>
+    <input id="name" name="name" maxlength="24" placeholder="Camera A" autocomplete="off">
+    <button id="start" type="submit" class="primary">Start camera</button>
+  </form>
+  <div id="controls" class="guest-controls" hidden>
+    <p id="hint" class="hint">Keep this page in front. Full quality turns on only when you are live or next.</p>
+    <button id="flip" type="button">Flip camera</button>
+    <button id="leave" type="button" class="quiet">Leave</button>
+  </div>
+  <p id="status" class="status guest-status" role="status"></p>
+  <script type="module" src="/dist/guest.js"></script>
+</body>
+</html>
