@@ -1,4 +1,6 @@
 import { Device } from 'mediasoup-client';
+import { mediaError } from './camera.js';
+import { createHostCamera } from './host-camera.js';
 import { connectSignal } from './signal.js';
 
 const signal = connectSignal();
@@ -25,6 +27,12 @@ const newRoom = document.querySelector('#new-room');
 const soundButton = document.querySelector('#sound');
 const status = document.querySelector('#status');
 const mix = document.querySelector('#mix');
+const pacingLine = document.querySelector('#pacing');
+const presetButtons = [...document.querySelectorAll('[data-preset]')];
+const hostCameraButton = document.querySelector('#host-camera');
+const recordButton = document.querySelector('#record');
+const recordState = document.querySelector('#record-state');
+const allCamerasButton = document.querySelector('#all-cameras');
 
 const names = new Map();
 const tiles = new Map();
@@ -38,13 +46,55 @@ const queue = [];
 let device = null;
 let recvTransport = null;
 let recvPromise = null;
-let switcher = { programPeerId: null, warmPeerId: null, minHoldMs: 1500, holdRemainingMs: 0 };
+let switcher = {
+  programPeerId: null,
+  warmPeerId: null,
+  presetId: 'podcast',
+  phase: 'idle',
+  everCut: false,
+  minHoldMs: 6000,
+  holdRemainingMs: 0,
+  cooldownMs: 3000,
+  cooldownRemainingMs: 0,
+};
 let holdUntil = 0;
+let cooldownUntil = 0;
 let prerollMs = 400;
 let inviteInfo = null;
 let replacing = false;
 let joined = false;
 let soundOn = false;
+let selfCameraId = null;
+let hostCamera = null;
+let recordingPhase = 'prep';
+let saveAllCameras = false;
+
+function syncPacing() {
+  const now = Date.now();
+  if (switcher.phase === 'hold') {
+    holdUntil = now + (switcher.holdRemainingMs || 0);
+    cooldownUntil = holdUntil + (switcher.cooldownMs || 0);
+  } else if (switcher.phase === 'cooldown') {
+    holdUntil = 0;
+    cooldownUntil = now + (switcher.cooldownRemainingMs || 0);
+  } else {
+    holdUntil = 0;
+    cooldownUntil = 0;
+  }
+  renderPacing();
+}
+
+function renderPacing() {
+  const now = Date.now();
+  let text = 'Tap a camera to cut';
+  if (holdUntil > now) text = `Hold · ${Math.ceil((holdUntil - now) / 1000)}s`;
+  else if (cooldownUntil > now) text = `Cooldown · ${Math.ceil((cooldownUntil - now) / 1000)}s`;
+  else if (switcher.everCut || switcher.phase === 'ready') text = 'Ready';
+  if (pacingLine) pacingLine.textContent = text;
+  for (const button of presetButtons) {
+    button.setAttribute('aria-pressed', button.dataset.preset === (switcher.presetId || 'podcast') ? 'true' : 'false');
+  }
+}
 
 function setStatus(text) {
   status.textContent = text || '';
@@ -69,6 +119,7 @@ function saveCreds(creds) {
 }
 
 function resetMedia() {
+  stopHostCamera();
   try { recvTransport?.close(); } catch { /* already closed */ }
   device = null;
   recvTransport = null;
@@ -255,28 +306,24 @@ function renderTiles() {
 }
 
 function renderCutButton() {
-  const remaining = Math.max(0, holdUntil - Date.now());
   const armed = Boolean(switcher.warmPeerId);
+  cutButton.disabled = !armed;
   if (!armed) {
-    cutButton.disabled = true;
     cutButton.textContent = 'Cut';
+    renderPacing();
     return;
   }
-  if (remaining > 0) {
-    cutButton.disabled = true;
-    cutButton.textContent = `Hold ${(remaining / 1000).toFixed(1)}`;
-    return;
-  }
-  cutButton.disabled = false;
   const warm = slots.get(switcher.warmPeerId)?.querySelector('video');
   const ready = warm && warm.readyState >= 2 && warm.videoWidth > 0;
   const armedAt = Number(cutButton.dataset.armedAt || 0);
   const warming = !ready && armedAt && Date.now() - armedAt < prerollMs + 2000;
   cutButton.textContent = warming ? 'Warming' : 'Cut';
+  renderPacing();
 }
 
 async function maybeConsume(info) {
   if (!device) return;
+  if (info.source === 'audio' && info.peerId && info.peerId === selfCameraId) return;
   if (info.source === 'program' && !isHot(info.peerId)) return;
   if (consumers.has(info.producerId) || pending.has(info.producerId)) return;
   pending.add(info.producerId);
@@ -320,6 +367,12 @@ async function applyEvent(msg) {
     renderTiles();
     if (invite.open && tiles.size === 1) invite.close();
   } else if (msg.event === 'peerLeft') {
+    if (msg.peerId === selfCameraId) {
+      selfCameraId = null;
+      if (hostCamera?.running) hostCamera.stop();
+      hostCamera = null;
+      renderHostCamera();
+    }
     dropPeer(msg.peerId);
   } else if (msg.event === 'producer') {
     known.set(msg.producerId, msg);
@@ -336,7 +389,7 @@ async function applyEvent(msg) {
   } else if (msg.event === 'switcher') {
     const previousWarm = switcher.warmPeerId;
     switcher = msg;
-    holdUntil = Date.now() + (msg.holdRemainingMs || 0);
+    syncPacing();
     if (msg.warmPeerId && msg.warmPeerId !== previousWarm) {
       cutButton.dataset.armedAt = String(Date.now());
     }
@@ -348,8 +401,15 @@ async function applyEvent(msg) {
     }
     renderTiles();
     renderCutButton();
+  } else if (msg.event === 'recording') {
+    recordingPhase = msg.phase || 'prep';
+    saveAllCameras = Boolean(msg.allCameras);
+    renderRecord();
   } else if (msg.event === 'roomClosed') {
     if (replacing) return;
+    recordingPhase = 'prep';
+    saveAllCameras = false;
+    renderRecord();
     resetMedia();
     sessionStorage.removeItem(storageKey);
     inviteInfo = null;
@@ -408,7 +468,9 @@ async function joinHost(creds) {
   device = new Device();
   await device.load({ routerRtpCapabilities: payload.rtpCapabilities });
   switcher = payload.switcher;
-  holdUntil = Date.now() + (payload.switcher.holdRemainingMs || 0);
+  recordingPhase = payload.recording?.phase || 'prep';
+  saveAllCameras = Boolean(payload.recording?.allCameras);
+  syncPacing();
   for (const peer of payload.peers) ensureTile(peer.id, peer.name);
   for (const producer of payload.producers) known.set(producer.producerId, producer);
     joined = true;
@@ -419,6 +481,7 @@ async function joinHost(creds) {
     inviteInfo = await signal.request('invite');
     renderTiles();
     renderCutButton();
+    renderRecord();
   }
 
 async function createRoom() {
@@ -449,12 +512,112 @@ async function arm(peerId) {
   }
 }
 
+async function choosePreset(id) {
+  try {
+    const data = await signal.request('setPreset', { presetId: id });
+    if (data.error) {
+      setStatus('Unknown preset');
+      return;
+    }
+    switcher = { ...switcher, ...data };
+    syncPacing();
+  } catch (error) {
+    setStatus(error.message);
+  }
+}
+
+function renderRecord() {
+  const on = recordingPhase === 'recording';
+  recordState.textContent = on ? (saveAllCameras ? 'Recording all cameras' : 'Recording') : 'Prep';
+  recordState.classList.toggle('is-recording', on);
+  recordButton.textContent = on ? 'Stop' : 'Record';
+  recordButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+  allCamerasButton.textContent = 'All cameras';
+  allCamerasButton.setAttribute('aria-pressed', saveAllCameras ? 'true' : 'false');
+}
+
+async function toggleRecord() {
+  recordButton.disabled = true;
+  try {
+    const data = await signal.request(recordingPhase === 'recording' ? 'stopRecord' : 'record');
+    recordingPhase = data.phase || 'prep';
+    renderRecord();
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    recordButton.disabled = false;
+  }
+}
+
+async function toggleAllCameras() {
+  allCamerasButton.disabled = true;
+  try {
+    const data = await signal.request('setAllCameras', { enabled: !saveAllCameras });
+    saveAllCameras = Boolean(data.allCameras);
+    recordingPhase = data.phase || recordingPhase;
+    renderRecord();
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    allCamerasButton.disabled = false;
+  }
+}
+
+function renderHostCamera() {
+  const on = Boolean(hostCamera?.running);
+  hostCameraButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+  hostCameraButton.textContent = on ? 'Stop this phone' : 'Use this phone';
+}
+
+function stopHostCamera() {
+  const camera = hostCamera;
+  hostCamera = null;
+  selfCameraId = null;
+  camera?.stop();
+  if (hostCameraButton) renderHostCamera();
+}
+
+async function toggleHostCamera() {
+  if (hostCamera?.running) {
+    stopHostCamera();
+    return;
+  }
+  if (!inviteInfo?.roomId) return;
+  const camera = createHostCamera();
+  hostCamera = camera;
+  hostCameraButton.disabled = true;
+  try {
+    const hello = await signal.welcome;
+    const id = await camera.start({
+      roomId: inviteInfo.roomId,
+      policy: hello.policy,
+      onPeer: (peerId) => { selfCameraId = peerId; },
+    });
+    if (hostCamera !== camera) return;
+    if (!id) {
+      stopHostCamera();
+      return;
+    }
+    renderHostCamera();
+    setStatus('');
+  } catch (error) {
+    if (hostCamera !== camera) return;
+    stopHostCamera();
+    setStatus(mediaError(error));
+  } finally {
+    hostCameraButton.disabled = false;
+  }
+}
+
 async function cut(peerId) {
-  if (cutButton.disabled && peerId && roleOf(peerId) !== 'warm') return;
+  if (!switcher.warmPeerId) return;
   try {
     const data = await signal.request('cut', peerId ? { peerId } : {});
-    if (data.error === 'min-hold') {
-      holdUntil = Date.now() + data.retryAfterMs;
+    if (data.phase) {
+      switcher = { ...switcher, ...data };
+      syncPacing();
+    }
+    if (data.error === 'min-hold' || data.error === 'cooldown') {
       renderCutButton();
       return;
     }
@@ -468,6 +631,12 @@ async function cut(peerId) {
 
 signal.on(onEvent);
 cutButton.addEventListener('click', () => { void cut(); });
+hostCameraButton.addEventListener('click', () => { void toggleHostCamera(); });
+recordButton.addEventListener('click', () => { void toggleRecord(); });
+allCamerasButton.addEventListener('click', () => { void toggleAllCameras(); });
+for (const button of presetButtons) {
+  button.addEventListener('click', () => { void choosePreset(button.dataset.preset); });
+}
 createButton.addEventListener('click', () => { soundOn = true; void createRoom(); });
 inviteButton.addEventListener('click', openInvite);
 closeInvite.addEventListener('click', () => invite.close());

@@ -112,5 +112,10 @@ async function dispatch(ws, msg, ctx) {
   if (msg.action === 'closeConsumer') return room.closeConsumer(peer, msg.consumerId);
   if (msg.action === 'arm') return room.arm(peer, msg.peerId);
   if (msg.action === 'cut') return room.cut(peer, msg.peerId);
+  if (msg.action === 'setPreset') return room.setPreset(peer, msg.presetId);
+  if (msg.action === 'record') return room.record(peer);
+  if (msg.action === 'stopRecord') return room.stopRecord(peer);
+  if (msg.action === 'setAllCameras') return room.setAllCameras(peer, msg.enabled);
+  if (msg.action === 'motion') return room.noteMotion(peer, msg.score);
   throw new Error('unknown action');
 }

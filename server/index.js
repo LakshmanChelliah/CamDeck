@@ -106,8 +106,8 @@ export async function start() {
   const origin = ctx.origin();
   console.log(`[camdeck] ${origin}`);
   console.log(`[camdeck] announced ${config.announcedIp}  rtp ${config.rtcPortRange.min}-${config.rtcPortRange.max}`);
-  if (config.egressUrl) console.log('[camdeck] egress configured');
-  else console.log('[camdeck] egress off (set EGRESS_URL=file:/absolute/out.flv or rtmp://...)');
+  if (config.egressUrl) console.log('[camdeck] record path configured; ffmpeg stays down until Record');
+  else console.log('[camdeck] recording waits for Record');
 
   return {
     origin,

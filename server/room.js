@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { createEgress } from './egress.js';
 import { listenInfos } from './config.js';
-import { incomingBitrateCap, uplinkFor } from './policy.js';
+import { createDirector } from './director.js';
+import { incomingBitrateCap, MAX_GUESTS, PREROLL_MS, uplinkFor } from './policy.js';
 import { primaryMime } from './sdp.js';
 import { createSwitcher } from './switcher.js';
 
@@ -36,9 +37,17 @@ const SOURCES = { audio: 'audio', preview: 'video', program: 'video' };
 export async function createRoom({ worker, config }) {
   const router = await worker.createRouter({ mediaCodecs: config.mediaCodecs });
   const switcher = createSwitcher();
+  const director = createDirector({ prerollMs: PREROLL_MS });
   const peers = new Map();
   const producers = new Map();
   let closed = false;
+  let levelObserver = null;
+  let levelsUnavailable = false;
+  let trackedWarmId = null;
+  let warmSince = 0;
+  let warmPinned = false;
+  let autoDirty = false;
+  let autoRunning = false;
   const id = roomCode();
   const hostKey = crypto.randomBytes(18).toString('base64url');
 
@@ -58,7 +67,21 @@ export async function createRoom({ worker, config }) {
 
   function publicSwitcher(extra = {}) {
     const { peerIds, ...view } = switcher.snapshot();
-    return { ...view, ...extra, peerCount: peerIds.length };
+    const pacing = director.snapshot();
+    return {
+      ...view,
+      ...extra,
+      peerCount: peerIds.length,
+      presetId: pacing.presetId,
+      presetLabel: pacing.label,
+      phase: pacing.phase,
+      everCut: pacing.everCut,
+      minHoldMs: pacing.minHoldMs,
+      holdRemainingMs: pacing.holdRemainingMs,
+      cooldownMs: pacing.cooldownMs,
+      cooldownRemainingMs: pacing.cooldownRemainingMs,
+      hysteresisDb: pacing.hysteresisDb,
+    };
   }
 
   function currentPlan() {
@@ -99,33 +122,176 @@ export async function createRoom({ worker, config }) {
     }
   }
 
+  function followMachineWarm(id) {
+    const next = id || null;
+    if (next === trackedWarmId) return;
+    trackedWarmId = next;
+    warmSince = next ? Date.now() : 0;
+    warmPinned = false;
+  }
+
   async function applyHotStateBody() {
     if (closed) return;
+    followMachineWarm(switcher.snapshot().warmPeerId);
     const view = switcher.snapshot();
+    const recordAll = egress.status().phase === 'recording' && egress.status().allCameras;
     for (const peer of peers.values()) {
       if (peer.role !== 'guest') continue;
       const uplink = uplinkFor(peer.id, view);
       const program = peer.producerBySource.get('program');
+      const keepPicture = uplink.program || recordAll;
       if (program && !program.closed) {
-        if (uplink.program) await program.resume();
+        if (keepPicture) await program.resume();
         else await program.pause();
       }
       if (!uplink.program) closeHostProgramConsumers(peer.id);
-      await setCap(peer, uplink);
-      send(peer, { event: 'uplink', ...uplink });
+      await setCap(peer, keepPicture ? { program: true } : uplink);
+      send(peer, { event: 'uplink', ...uplink, recording: recordAll });
     }
     emitHosts({ event: 'switcher', ...publicSwitcher() });
     await egress.sync(currentPlan());
+    await egress.syncCameras(cameraPlan());
   }
 
   // Joins, cuts, and publishes can overlap on the event loop. Apply one at a time
   // so two ffmpeg processes are never started for the same room.
-  let hotChain = Promise.resolve();
+  let chain = Promise.resolve();
+  function enqueue(task) {
+    const run = chain.then(task, task);
+    chain = run.then(() => {}, () => {});
+    return run;
+  }
   function applyHotState() {
-    hotChain = hotChain.then(() => applyHotStateBody()).catch((error) => {
+    return enqueue(() => applyHotStateBody()).catch((error) => {
       console.warn('[camdeck] hot state', error.message || error);
     });
-    return hotChain;
+  }
+
+  function onVolumes(volumes) {
+    if (closed) return;
+    const sample = new Map();
+    for (const entry of volumes || []) {
+      const peerId = entry.producer?.appData?.peerId;
+      const volume = Number(entry.volume);
+      if (!peerId || !Number.isFinite(volume)) continue;
+      const previous = sample.get(peerId);
+      if (previous === undefined || volume > previous) sample.set(peerId, volume);
+    }
+    director.replaceLevels(sample);
+    scheduleAuto();
+  }
+
+  function onSilence() {
+    if (closed) return;
+    director.replaceLevels(new Map());
+    scheduleAuto();
+  }
+
+  async function watchAudio(producer) {
+    if (levelsUnavailable || closed) return;
+    try {
+      if (!levelObserver) {
+        levelObserver = await router.createAudioLevelObserver({
+          maxEntries: MAX_GUESTS,
+          threshold: -80,
+          interval: 200,
+        });
+        levelObserver.on('volumes', onVolumes);
+        levelObserver.on('silence', onSilence);
+      }
+      await levelObserver.addProducer({ producerId: producer.id });
+    } catch (error) {
+      levelsUnavailable = true;
+      console.warn('[camdeck] audio levels unavailable', error.message || error);
+    }
+  }
+
+  async function unwatchAudio(producerId) {
+    if (!levelObserver) return;
+    try {
+      await levelObserver.removeProducer({ producerId });
+    } catch {
+      // The producer is already gone.
+    }
+  }
+
+  async function performCut(targetId, { manual }) {
+    const view = switcher.snapshot();
+    const target = targetId || view.warmPeerId;
+    if (!manual) {
+      const gate = director.gate({
+        manual: false,
+        peerId: target,
+        programPeerId: view.programPeerId,
+        peerIds: view.peerIds,
+      });
+      if (!gate.ok) {
+        return { ...publicSwitcher(), error: gate.error, retryAfterMs: gate.retryAfterMs };
+      }
+    }
+    const result = switcher.cut(target);
+    if (result.error) return { ...publicSwitcher(), ...result };
+    director.noteCut();
+    // Picture only. The mic mix and the file egress keep the same audio producers.
+    try {
+      await applyHotStateBody();
+    } catch (error) {
+      console.warn('[camdeck] hot state', error.message || error);
+    }
+    console.log('[camdeck] cut', manual ? 'manual' : 'auto');
+    return publicSwitcher();
+  }
+
+  async function runAutoBody() {
+    if (closed) return;
+    const view = switcher.snapshot();
+    if ((view.warmPeerId || null) !== trackedWarmId) followMachineWarm(view.warmPeerId);
+    const decision = director.decide({
+      programPeerId: view.programPeerId,
+      warmPeerId: view.warmPeerId,
+      warmSince,
+      warmPinned,
+      peerIds: view.peerIds,
+    });
+    if (decision.action === 'arm' && decision.peerId) {
+      const armed = switcher.arm(decision.peerId);
+      if (armed.error) return;
+      try {
+        await applyHotStateBody();
+      } catch (error) {
+        console.warn('[camdeck] hot state', error.message || error);
+      }
+      return;
+    }
+    if (decision.action === 'cut' && decision.peerId) {
+      await performCut(decision.peerId, { manual: false });
+    }
+  }
+
+  function noteMotion(peer, score) {
+    if (peer.role !== 'guest') return { ok: false };
+    director.noteMotion(peer.id, score);
+    scheduleAuto();
+    return { ok: true };
+  }
+
+  function scheduleAuto() {
+    autoDirty = true;
+    if (autoRunning || closed) return;
+    autoRunning = true;
+    void enqueue(async () => {
+      try {
+        while (autoDirty && !closed) {
+          autoDirty = false;
+          await runAutoBody();
+        }
+      } catch (error) {
+        console.warn('[camdeck] auto', error.message || error);
+      } finally {
+        autoRunning = false;
+        if (autoDirty && !closed) scheduleAuto();
+      }
+    });
   }
 
   function describeProducer(producer) {
@@ -153,8 +319,12 @@ export async function createRoom({ worker, config }) {
     const peer = peers.get(peerId);
     if (!peer) return;
     peers.delete(peerId);
-    if (peer.role === 'guest') switcher.removePeer(peerId);
+    if (peer.role === 'guest') {
+      switcher.removePeer(peerId);
+      director.forgetPeer(peerId);
+    }
     for (const producer of peer.producerBySource.values()) {
+      if (producer.appData.source === 'audio') await unwatchAudio(producer.id);
       producers.delete(producer.id);
       if (!producer.closed) producer.close();
       emitHosts({
@@ -219,6 +389,7 @@ export async function createRoom({ worker, config }) {
     if (role === 'guest') payload.uplink = uplink;
     if (role === 'host') {
       payload.switcher = publicSwitcher();
+      payload.recording = { phase: egress.status().phase };
       payload.peers = [...peers.values()].filter((item) => item.role === 'guest').map((item) => ({
         id: item.id,
         name: item.name,
@@ -286,6 +457,7 @@ export async function createRoom({ worker, config }) {
     });
     peer.producerBySource.set(source, producer);
     producers.set(producer.id, producer);
+    if (source === 'audio') await watchAudio(producer);
     const uplink = uplinkFor(peer.id, switcher.snapshot());
     if (source === 'program' && !uplink.program) await producer.pause();
     emitHosts({
@@ -366,18 +538,94 @@ export async function createRoom({ worker, config }) {
 
   async function arm(peer, targetId) {
     if (peer.role !== 'host') throw new Error('only the host can arm');
-    const result = switcher.arm(targetId);
-    if (result.error) return result;
-    await applyHotState();
-    return publicSwitcher({ releasedPeerId: result.releasedPeerId });
+    return enqueue(async () => {
+      const result = switcher.arm(targetId);
+      if (result.error) return result;
+      trackedWarmId = targetId;
+      warmSince = Date.now();
+      warmPinned = true;
+      try {
+        await applyHotStateBody();
+      } catch (error) {
+        console.warn('[camdeck] hot state', error.message || error);
+      }
+      return publicSwitcher({ releasedPeerId: result.releasedPeerId });
+    });
   }
 
   async function cut(peer, targetId) {
     if (peer.role !== 'host') throw new Error('only the host can cut');
-    const result = switcher.cut(targetId);
-    if (result.error) return result;
-    await applyHotState();
-    return publicSwitcher();
+    return enqueue(() => performCut(targetId, { manual: true }));
+  }
+
+  function setPreset(peer, presetId) {
+    if (peer.role !== 'host') throw new Error('only the host can set the preset');
+    return enqueue(() => {
+      const applied = director.setPreset(presetId);
+      if (!applied) return { error: 'unknown-preset' };
+      emitHosts({ event: 'switcher', ...publicSwitcher() });
+      return publicSwitcher();
+    });
+  }
+
+  function recordingView() {
+    const status = egress.status();
+    return {
+      phase: status.phase,
+      allCameras: Boolean(status.allCameras),
+      programPath: status.programPath || null,
+      clockPath: status.clockPath || null,
+      t0: status.t0 || null,
+    };
+  }
+
+  function publishRecording() {
+    const view = recordingView();
+    emitHosts({ event: 'recording', ...view });
+    return view;
+  }
+
+  function cameraPlan() {
+    const list = [];
+    for (const peer of peers.values()) {
+      if (peer.role !== 'guest') continue;
+      const program = peer.producerBySource.get('program');
+      const audio = peer.producerBySource.get('audio');
+      if (!program || program.closed || !audio || audio.closed) continue;
+      list.push({
+        peerId: peer.id,
+        name: peer.name,
+        programProducerId: program.id,
+        audioProducerId: audio.id,
+      });
+    }
+    return list;
+  }
+
+  function record(peer) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.begin();
+      await applyHotStateBody();
+      return publishRecording();
+    });
+  }
+
+  function stopRecord(peer) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.end();
+      return publishRecording();
+    });
+  }
+
+  function setAllCameras(peer, enabled) {
+    if (peer.role !== 'host') throw new Error('only the host records');
+    return enqueue(async () => {
+      await egress.setAllCameras(Boolean(enabled));
+      await applyHotStateBody();
+      return publishRecording();
+    });
   }
 
   function dump() {
@@ -386,6 +634,10 @@ export async function createRoom({ worker, config }) {
       roomId: id,
       programPeerId: view.programPeerId,
       warmPeerId: view.warmPeerId,
+      presetId: view.presetId,
+      phase: view.phase,
+      holdRemainingMs: view.holdRemainingMs,
+      cooldownRemainingMs: view.cooldownRemainingMs,
       guests: [...peers.values()].filter((peer) => peer.role === 'guest').map(guestSummary),
       egress: egress.status(),
     };
@@ -401,6 +653,8 @@ export async function createRoom({ worker, config }) {
     }
     peers.clear();
     producers.clear();
+    try { levelObserver?.close(); } catch { /* closing */ }
+    levelObserver = null;
     await egress.stop();
     router.close();
   }
@@ -424,6 +678,11 @@ export async function createRoom({ worker, config }) {
     closeConsumer,
     arm,
     cut,
+    setPreset,
+    record,
+    stopRecord,
+    setAllCameras,
+    noteMotion,
     removePeer,
     dump,
     close,

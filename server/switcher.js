@@ -1,18 +1,14 @@
-import { MAX_GUESTS, MIN_HOLD_MS } from './policy.js';
+import { MAX_GUESTS } from './policy.js';
 
 export function createSwitcher({
-  now = Date.now,
-  minHoldMs = MIN_HOLD_MS,
   maxGuests = MAX_GUESTS,
 } = {}) {
   const peers = new Set();
   let programPeerId = null;
   let warmPeerId = null;
-  let lastCutAt = 0;
 
   function snapshot() {
-    const holdRemainingMs = lastCutAt ? Math.max(0, minHoldMs - (now() - lastCutAt)) : 0;
-    return { programPeerId, warmPeerId, minHoldMs, holdRemainingMs, peerIds: [...peers] };
+    return { programPeerId, warmPeerId, peerIds: [...peers] };
   }
 
   function firstOther(than) {
@@ -60,13 +56,10 @@ export function createSwitcher({
       if (!peers.has(target)) return { error: 'unknown-peer' };
       if (target === programPeerId) return { error: 'already-program' };
       if (target !== warmPeerId) return { error: 'not-armed' };
-      const retryAfterMs = lastCutAt ? minHoldMs - (now() - lastCutAt) : 0;
-      if (retryAfterMs > 0) return { error: 'min-hold', retryAfterMs };
       const previousPeerId = programPeerId;
       programPeerId = target;
       warmPeerId = previousPeerId && peers.has(previousPeerId) ? previousPeerId : firstOther(programPeerId);
       if (warmPeerId === programPeerId) warmPeerId = firstOther(programPeerId);
-      lastCutAt = now();
       return { ...snapshot(), previousPeerId };
     },
   };

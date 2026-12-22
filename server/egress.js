@@ -5,6 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { consumerSdp, primaryMime } from './sdp.js';
 
+export function shouldStartFfmpeg({ recording, videoProducerId }) {
+  return Boolean(recording && videoProducerId);
+}
+
+export function cameraFileName(index, name) {
+  const slug = String(name || 'camera')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24) || 'camera';
+  return `cam-${index}-${slug}.flv`;
+}
+
+export function syncMark({ t0, offsetMs }) {
+  return `t0=${t0};offsetMs=${offsetMs}`;
+}
+
 export function egressAction(prev, next) {
   if (!next.videoProducerId) return 'idle';
   const audioKey = next.audioProducerIds.join(',');
@@ -81,6 +98,16 @@ export function createEgress({ router, getProducer, url = '' }) {
   }
 
   let stopped = false;
+  let recording = false;
+  let allCameras = false;
+  let sessionDir = null;
+  let programPath = null;
+  let t0 = null;
+  let t0Ms = 0;
+  let programOffsetMs = null;
+  const cameraRuns = new Map();
+  const finishedCameras = [];
+  let camIndex = 0;
   let chain = Promise.resolve();
   let current = null;
   let ffmpeg = null;
@@ -97,12 +124,17 @@ export function createEgress({ router, getProducer, url = '' }) {
   function status() {
     return {
       enabled,
+      phase: recording ? 'recording' : 'prep',
+      allCameras,
       running: Boolean(ffmpeg && ffmpeg.exitCode === null && !ffmpeg.killed),
       restarts,
       swaps,
       lastAction,
       error,
-      output: enabled ? kind : null,
+      output: programPath ? 'file' : (enabled ? kind : null),
+      programPath,
+      clockPath: sessionDir ? path.join(sessionDir, 'clock.json') : null,
+      t0,
     };
   }
 
@@ -160,7 +192,7 @@ export function createEgress({ router, getProducer, url = '' }) {
     return { port, transport, consumer, producerId: producer.id };
   }
 
-  function ffmpegArgs(videoPath, audioPaths) {
+  function ffmpegArgs(videoPath, audioPaths, outputPath, offsetMs) {
     const args = ['-y', '-loglevel', 'warning', '-nostdin'];
     const pushInput = (sdpPath) => {
       args.push(
@@ -188,7 +220,8 @@ export function createEgress({ router, getProducer, url = '' }) {
     }
     args.push('-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-g', '48');
     if (audioPaths.length) args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
-    args.push(...outputArgs(url));
+    if (t0) args.push('-metadata', `comment=${syncMark({ t0, offsetMs })}`);
+    args.push('-f', 'flv', outputPath);
     return args;
   }
 
@@ -216,7 +249,9 @@ export function createEgress({ router, getProducer, url = '' }) {
       audioPaths.push(audioPath);
     }
     stderr = '';
-    const proc = spawn('ffmpeg', ffmpegArgs(videoPath, audioPaths), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const offsetMs = Math.max(0, Date.now() - t0Ms);
+    programOffsetMs = offsetMs;
+    const proc = spawn('ffmpeg', ffmpegArgs(videoPath, audioPaths, programPath, offsetMs), { stdio: ['ignore', 'ignore', 'pipe'] });
     ffmpeg = proc;
     proc.stderr.on('data', (chunk) => {
       stderr = (stderr + chunk.toString()).slice(-4000);
@@ -235,6 +270,116 @@ export function createEgress({ router, getProducer, url = '' }) {
       audioKey: plan.audioProducerIds.join(','),
     };
     error = null;
+    await writeClock();
+  }
+
+  async function writeClock() {
+    if (!sessionDir || !t0) return;
+    const files = [];
+    if (programOffsetMs != null) {
+      files.push({ file: 'program.flv', kind: 'program', offsetMs: programOffsetMs });
+    }
+    const cameras = [...cameraRuns.values(), ...finishedCameras];
+    for (const run of cameras) {
+      files.push({
+        file: run.file,
+        kind: 'camera',
+        name: run.name,
+        peerId: run.peerId,
+        offsetMs: run.offsetMs,
+      });
+    }
+    const body = `${JSON.stringify({ t0, t0Ms, files }, null, 2)}\n`;
+    await fs.writeFile(path.join(sessionDir, 'clock.json'), body);
+  }
+
+  async function stopCameraRun(run) {
+    const proc = run.proc;
+    run.proc = null;
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolve) => proc.once('exit', resolve)),
+        delay(1000).then(() => { if (proc.exitCode === null) proc.kill('SIGKILL'); }),
+      ]);
+    }
+    while (run.legs.length) await closeLeg(run.legs.pop());
+  }
+
+  async function stopAllCameras() {
+    for (const run of cameraRuns.values()) {
+      finishedCameras.push(run);
+      await stopCameraRun(run);
+    }
+    cameraRuns.clear();
+  }
+
+  async function startCamera(camera) {
+    const picture = getProducer(camera.programProducerId);
+    const audio = getProducer(camera.audioProducerId);
+    if (!picture || !audio || !sessionDir) return;
+    tmpDir = tmpDir || await fs.mkdtemp(path.join(os.tmpdir(), 'camdeck-egress-'));
+    camIndex += 1;
+    const file = cameraFileName(camIndex, camera.name);
+    const offsetMs = Math.max(0, Date.now() - t0Ms);
+    const video = await makeLeg(picture);
+    const mic = await makeLeg(audio);
+    const videoSdp = path.join(tmpDir, `cam-${camIndex}-video.sdp`);
+    const audioSdp = path.join(tmpDir, `cam-${camIndex}-audio.sdp`);
+    await fs.writeFile(videoSdp, consumerSdp(video.consumer, video.port));
+    await fs.writeFile(audioSdp, consumerSdp(mic.consumer, mic.port));
+    const outputPath = path.join(sessionDir, file);
+    let camStderr = '';
+    const proc = spawn('ffmpeg', ffmpegArgs(videoSdp, [audioSdp], outputPath, offsetMs), { stdio: ['ignore', 'ignore', 'pipe'] });
+    proc.stderr.on('data', (chunk) => {
+      camStderr = (camStderr + chunk.toString()).slice(-1500);
+    });
+    proc.on('exit', (code) => {
+      if (code) console.warn('[camdeck] camera ffmpeg', file, code, camStderr);
+    });
+    const run = {
+      peerId: camera.peerId,
+      name: camera.name,
+      file,
+      offsetMs,
+      proc,
+      legs: [video, mic],
+    };
+    cameraRuns.set(camera.peerId, run);
+    try {
+      await waitUntilBusy(video.port, proc, () => camStderr);
+    } catch (err) {
+      cameraRuns.delete(camera.peerId);
+      await stopCameraRun(run);
+      throw err;
+    }
+    if (/error|invalid|failed/i.test(camStderr)) {
+      console.warn('[camdeck] camera ffmpeg', file, camStderr.slice(-400));
+    }
+  }
+
+  async function syncCamerasNow(list) {
+    if (stopped || !recording || !sessionDir) return;
+    if (!allCameras) {
+      if (cameraRuns.size) {
+        await stopAllCameras();
+        await writeClock();
+      }
+      return;
+    }
+    const wanted = new Set((list || []).map((camera) => camera.peerId));
+    for (const [peerId, run] of [...cameraRuns]) {
+      if (wanted.has(peerId)) continue;
+      cameraRuns.delete(peerId);
+      finishedCameras.push(run);
+      await stopCameraRun(run);
+    }
+    for (const camera of list || []) {
+      if (cameraRuns.has(camera.peerId)) continue;
+      if (!camera.programProducerId || !camera.audioProducerId) continue;
+      await startCamera(camera);
+    }
+    await writeClock();
   }
 
   async function swapVideo(plan) {
@@ -247,9 +392,8 @@ export function createEgress({ router, getProducer, url = '' }) {
   }
 
   async function syncNow(plan) {
-    if (stopped) return;
-    if (!enabled) {
-      lastAction = 'idle';
+    if (stopped || !recording) {
+      if (!recording) lastAction = 'prep';
       return;
     }
     const action = egressAction(current, plan);
@@ -270,24 +414,76 @@ export function createEgress({ router, getProducer, url = '' }) {
       }
     }
     await stopFfmpeg();
-    if (stopped || !plan.videoProducerId) return;
+    if (stopped || !recording || !shouldStartFfmpeg({ recording, videoProducerId: plan.videoProducerId })) return;
     await startPipeline(plan);
     restarts += 1;
     lastAction = action === 'swap' ? 'restart' : action;
   }
 
   function sync(plan) {
-    if (stopped) return Promise.resolve();
+    if (stopped) return Promise.resolve(status());
     chain = chain.then(() => syncNow(plan)).catch((err) => {
       error = scrub(err.message || String(err), url);
       console.warn('[camdeck] egress:', error);
     });
-    return chain;
+    return chain.then(() => status());
+  }
+
+  function recordRoot() {
+    if (url && url.startsWith('file:')) {
+      const target = fileTarget(url);
+      const parent = target.endsWith('.flv') ? path.dirname(target) : target;
+      return path.join(parent, 'camdeck');
+    }
+    return path.join(os.tmpdir(), 'camdeck');
+  }
+
+  async function openSession() {
+    const nowMs = Date.now();
+    t0Ms = nowMs;
+    t0 = new Date(nowMs).toISOString();
+    programOffsetMs = null;
+    cameraRuns.clear();
+    finishedCameras.length = 0;
+    camIndex = 0;
+    const stamp = t0.replace(/[-:.]/g, '');
+    sessionDir = path.join(recordRoot(), stamp);
+    await fs.mkdir(sessionDir, { recursive: true });
+    programPath = path.join(sessionDir, 'program.flv');
+    await writeClock();
+  }
+
+  function begin() {
+    if (stopped || recording) return Promise.resolve(status());
+    recording = true;
+    chain = chain.then(async () => {
+      await openSession();
+    }).catch((err) => {
+      error = scrub(err.message || String(err), url);
+      console.warn('[camdeck] record:', error);
+    });
+    return chain.then(() => status());
+  }
+
+  function end() {
+    if (stopped || !recording) return Promise.resolve(status());
+    recording = false;
+    chain = chain.then(async () => {
+      await stopAllCameras();
+      await stopFfmpeg();
+      lastAction = 'prep';
+      await writeClock();
+    }).catch((err) => {
+      error = scrub(err.message || String(err), url);
+      console.warn('[camdeck] record:', error);
+    });
+    return chain.then(() => status());
   }
 
   async function stop() {
     stopped = true;
     await chain.catch(() => {});
+    await stopAllCameras();
     await stopFfmpeg();
     if (tmpDir) {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -295,5 +491,19 @@ export function createEgress({ router, getProducer, url = '' }) {
     }
   }
 
-  return { sync, status, stop };
+  function setAllCameras(enabled) {
+    allCameras = Boolean(enabled);
+    return Promise.resolve(status());
+  }
+
+  function syncCameras(cameras) {
+    if (stopped || !recording) return Promise.resolve(status());
+    chain = chain.then(() => syncCamerasNow(cameras)).catch((err) => {
+      error = scrub(err.message || String(err), url);
+      console.warn('[camdeck] cameras:', error);
+    });
+    return chain.then(() => status());
+  }
+
+  return { sync, syncCameras, setAllCameras, begin, end, status, stop };
 }
